@@ -261,9 +261,12 @@ export function newSlot(): SquadSlot {
   return { id: crypto.randomUUID(), roles: [] };
 }
 
-// Repair pre-2026-08-29 data where folders ended up nested inside other folders
-// (caused by a create-inside-folder bug). Pulls every nested folder up to the root
-// level so folders are always siblings, and drops any duplicate ids that surfaced.
+// Removes duplicate ids from legacy plans and shallow-copies each subtree.
+// Folder detection has one source of truth for cards, modal and tree operations.
+export function isFolderPlan(plan: SquadPlan): boolean {
+  return plan.kind === "folder" || (plan.children?.length ?? 0) > 0;
+}
+
 export function normalizeSquadPlans(plans: SquadPlan[]): SquadPlan[] {
   const seen = new Set<string>();
   const out: SquadPlan[] = [];
