@@ -280,6 +280,22 @@
             {#if plan.notes}
               <span class="planner-note-preview">{plan.notes}</span>
             {/if}
+            {#if !isFolderPlan(plan) && plan.subgroups.length}
+              <div class="planner-squad-preview">
+                {#each plan.subgroups as group, gi (group.id)}
+                  <div class="planner-squad-row">
+                    <span class="planner-squad-label">SG{gi + 1}</span>
+                    {#each group.slots as slot (slot.id)}
+                      {#if slotIcon(slot)}
+                        <img src={slotIcon(slot)} alt={slotSpecName(slot)} title={slot.playerName ? `${slotSpecName(slot)} — ${slot.playerName}` : slotSpecName(slot)} />
+                      {:else}
+                        <span class="planner-squad-empty">+</span>
+                      {/if}
+                    {/each}
+                  </div>
+                {/each}
+              </div>
+            {/if}
             <span class="planner-coverage">
               <span class:ok={coverageFor(plan, "Quickness")}>Q</span>
               <span class:ok={coverageFor(plan, "Alacrity")}>A</span>
@@ -525,6 +541,11 @@
   .planner-card-name { font-size: 12px; font-weight: 800; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .planner-count, .planner-tag { font-size: 9px; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
   .planner-note-preview { font-size: 10px; color: var(--text-muted); line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .planner-squad-preview { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; }
+  .planner-squad-row { display: flex; align-items: center; gap: 3px; }
+  .planner-squad-label { width: 26px; flex: none; font-size: 8px; font-weight: 800; color: var(--text-muted); letter-spacing: .04em; }
+  .planner-squad-row img { width: 20px; height: 20px; border-radius: 5px; border: 1px solid var(--border); }
+  .planner-squad-empty { width: 20px; height: 20px; border-radius: 5px; border: 1px dashed var(--border); display: grid; place-items: center; font-size: 10px; color: var(--text-muted); }
   .planner-coverage { display: flex; gap: 4px; }
   .planner-coverage span { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; font-size: 9px; font-weight: 800; color: var(--fail); background: color-mix(in srgb, var(--fail) 12%, transparent); }
   .planner-coverage span.ok { color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
@@ -554,7 +575,7 @@
   .planner-coverage-strip { display: flex; flex-wrap: wrap; gap: 8px; }
   .planner-coverage-strip span { font-size: 10px; font-weight: 800; color: var(--fail); background: color-mix(in srgb, var(--fail) 12%, transparent); border-radius: 5px; padding: 4px 8px; }
   .planner-coverage-strip span.ok { color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
-  .planner-subgroups { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+  .planner-subgroups { display: grid; grid-template-columns: 1fr; gap: 10px; }
   .planner-subgroup { background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; }
   .planner-subgroup header { font-size: 10px; font-weight: 800; color: var(--text-muted); text-transform: uppercase; letter-spacing: .06em; margin-bottom: 8px; }
   .planner-slots { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
