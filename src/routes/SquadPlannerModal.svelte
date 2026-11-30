@@ -847,20 +847,20 @@
     opacity: 0.5;
   }
   .slot-chip-prof {
-    width: 70%;
-    height: 70%;
-    object-fit: contain;
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6));
-  }
-  .slot-icons {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-  }
-  .slot-icon {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
+      width: 44px;
+      height: 44px;
+      object-fit: contain;
+      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6));
+    }
+    .slot-icons {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .slot-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
     background: rgba(0, 0, 0, 0.72);
     border: 1px solid rgba(255, 255, 255, 0.35);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
@@ -1043,8 +1043,8 @@
     transform: translateY(-2px);
   }
   .prof-cell img {
-    width: 38px;
-    height: 38px;
+    width: 46px;
+    height: 46px;
     object-fit: contain;
   }
 

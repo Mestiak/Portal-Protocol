@@ -544,8 +544,8 @@
   .planner-squad-preview { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; }
   .planner-squad-row { display: flex; align-items: center; gap: 3px; }
   .planner-squad-label { width: 26px; flex: none; font-size: 8px; font-weight: 800; color: var(--text-muted); letter-spacing: .04em; }
-  .planner-squad-row img { width: 20px; height: 20px; border-radius: 5px; border: 1px solid var(--border); }
-  .planner-squad-empty { width: 20px; height: 20px; border-radius: 5px; border: 1px dashed var(--border); display: grid; place-items: center; font-size: 10px; color: var(--text-muted); }
+  .planner-squad-row img { width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--border); }
+  .planner-squad-empty { width: 26px; height: 26px; border-radius: 6px; border: 1px dashed var(--border); display: grid; place-items: center; font-size: 12px; color: var(--text-muted); }
   .planner-coverage { display: flex; gap: 4px; }
   .planner-coverage span { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; font-size: 9px; font-weight: 800; color: var(--fail); background: color-mix(in srgb, var(--fail) 12%, transparent); }
   .planner-coverage span.ok { color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
@@ -586,10 +586,10 @@
   }
   .planner-slot:hover { transform: translateY(-2px); }
   .planner-slot.selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
-  .planner-slot img { width: 34px; height: 34px; border-radius: 8px; }
+  .planner-slot img { width: 42px; height: 42px; border-radius: 9px; }
   .planner-slot-roles { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px; min-height: 14px; }
-  .planner-slot-roles img { width: 14px; height: 14px; border-radius: 3px; }
-  .planner-role-chip { font-size: 7px; color: var(--accent); font-weight: 800; }
+  .planner-slot-roles img { width: 20px; height: 20px; border-radius: 5px; }
+  .planner-role-chip { font-size: 9px; color: var(--accent); font-weight: 800; }
   .planner-banner { height: 74px; background-size: cover; background-position: center; border-bottom: 1px solid var(--border); }
   .planner-banner-preview { height: 100px; border: 1px solid var(--border); border-radius: var(--radius); background-size: cover; background-position: center; display: grid; place-items: center; color: var(--text-muted); font-size: 10px; }
   .planner-small { width: min(520px, calc(100vw - 40px)); }
