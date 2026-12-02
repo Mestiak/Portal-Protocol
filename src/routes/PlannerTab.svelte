@@ -597,7 +597,22 @@
   .planner-notes-btn:hover { border-color: var(--accent); }
   .planner-add-subgroup { align-self: flex-start; background: transparent; border: 1px dashed var(--border); border-radius: var(--radius); color: var(--text-muted); padding: 6px 10px; font-size: 10px; cursor: pointer; }
   .planner-add-subgroup:hover { color: var(--accent); border-color: var(--accent); }
-  .planner-notepad { width: 100%; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius); color: var(--text); padding: 10px; font-family: inherit; font-size: 12px; line-height: 1.5; resize: vertical; }
+  .planner-notepad {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 150px;
+    max-height: 60vh;
+    resize: vertical;
+    overflow-y: auto;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text);
+    padding: 10px;
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.5;
+  }
   .planner-notepad:focus { outline: none; border-color: var(--accent); }
   .planner-slot i { font-size: 14px; color: var(--text-muted); }
   .planner-slot-name { font-size: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
