@@ -8739,17 +8739,21 @@ async function testWebhook(wh: any) {
             <div style="display: flex; flex-direction: column; gap: 6px; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;">
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
                 <div>
-                  <div style="font-size: 13px; font-weight: 600; color: var(--text);">CM / LCM / Quick Play Backfill</div>
+                  <div style="font-size: 13px; font-weight: 600; color: var(--text);">Complete Missing Mode Badges</div>
+                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">CM / LCM / Quick Play</div>
+                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
+                    CM = normal mode, LCM = legendary normal mode, QP = Quick Play. Older logs can have a blank mode flag, so the badge may be missing. This fills those blanks from the log file and a boss list. It only writes when it can prove the mode; if it can't, it leaves the record alone. A large “would change” number often means blank flags, not wrong badges.
+                  </div>
                   <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
                     {#if modeBackfillStatus === null}
-                      Checking safe-pass status…
-                    {:else if modeBackfillStatus.defaults_done && modeBackfillStatus.ei_done}
-                      Safe pass complete. Optional EI pass complete.
-                    {:else if modeBackfillStatus.defaults_done}
-                      Safe pass complete. Optional EI pass pending for {modeBackfillStatus.remaining_ei} record(s).
-                    {:else}
-                      Safe pass not run yet. Local-only: reads .evtc files and eligibility rules; no dps.report or EI.
-                    {/if}
+                                        Checking safe-pass status…
+                                      {:else if modeBackfillStatus.defaults_done && modeBackfillStatus.ei_done}
+                                        Safe pass and optional EI pass complete.
+                                      {:else if modeBackfillStatus.defaults_done}
+                                        Safe pass complete. {modeBackfillStatus.remaining_ei} record(s) still need the optional Elite Insights pass to determine LCM.
+                                      {:else}
+                                        No safe pass has run yet. Local-only: reads .evtc files and boss rules. It does not call dps.report or Elite Insights.
+                                      {/if}
                   </div>
                 </div>
               </div>
