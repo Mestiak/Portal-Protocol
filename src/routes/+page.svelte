@@ -6086,9 +6086,11 @@ async function testWebhook(wh: any) {
     modeBackfillBackupError = "";
     try {
       modeBackfillDryRun = await invoke<ModeBackfillResult>("backfill_mode_history", {
-        allowEi: false,
-        dryRun: true,
-        force: false,
+        args: {
+          allowEi: false,
+          dryRun: true,
+          force: false,
+        },
       });
       await refreshModeBackfillStatus();
     } catch (e) {
@@ -6126,9 +6128,11 @@ async function testWebhook(wh: any) {
     modeBackfillProgress = null;
     try {
       const res = await invoke<ModeBackfillResult>("backfill_mode_history", {
-        allowEi: false,
-        dryRun: false,
-        force: true,
+        args: {
+          allowEi: false,
+          dryRun: false,
+          force: true,
+        },
       });
       modeBackfillDryRun = null;
       if (res.canceled) {
