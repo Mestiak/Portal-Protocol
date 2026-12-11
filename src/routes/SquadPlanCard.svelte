@@ -292,8 +292,8 @@
     right: 0;
     bottom: 6px;
     margin: auto;
-    width: 74%;
-    height: 74%;
+    width: 90%;
+    height: 90%;
     object-fit: contain;
   }
   .cc-player {
@@ -327,9 +327,9 @@
     min-height: 17px;
   }
   .cc-role-icon {
-    width: 17px;
-    height: 17px;
-    border-radius: 5px;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
     background: rgba(0, 0, 0, 0.6);
     border: 1px solid rgba(255, 255, 255, 0.25);
     object-fit: contain;

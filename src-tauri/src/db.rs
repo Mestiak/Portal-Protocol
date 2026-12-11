@@ -131,7 +131,47 @@ pub fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             last_checked  TEXT,
             UNIQUE(source, link_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_external_created ON external_logs(created_at DESC);",
+        CREATE INDEX IF NOT EXISTS idx_external_created ON external_logs(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS squad_plans (
+            id            TEXT PRIMARY KEY,
+            name          TEXT NOT NULL,
+            kind          TEXT NOT NULL CHECK(kind IN ('folder','roster')),
+            parent_id     TEXT REFERENCES squad_plans(id) ON DELETE CASCADE,
+            position      INTEGER NOT NULL DEFAULT 0,
+            encounter_tag TEXT,
+            banner        TEXT,
+            subtitle      TEXT,
+            accent        TEXT,
+            notes         TEXT,
+            created_at    INTEGER NOT NULL DEFAULT 0,
+            updated_at    INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_squad_parent ON squad_plans(parent_id, position);
+
+        CREATE TABLE IF NOT EXISTS squad_subgroups (
+            id       TEXT PRIMARY KEY,
+            plan_id  TEXT NOT NULL REFERENCES squad_plans(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_squad_subgroups_plan ON squad_subgroups(plan_id, position);
+
+        CREATE TABLE IF NOT EXISTS squad_slots (
+            id            TEXT PRIMARY KEY,
+            subgroup_id   TEXT NOT NULL REFERENCES squad_subgroups(id) ON DELETE CASCADE,
+            position      INTEGER NOT NULL DEFAULT 0,
+            profession_id INTEGER,
+            elite_spec_id INTEGER,
+            player_name   TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_squad_slots_subgroup ON squad_slots(subgroup_id, position);
+
+        CREATE TABLE IF NOT EXISTS slot_roles (
+            slot_id  TEXT NOT NULL REFERENCES squad_slots(id) ON DELETE CASCADE,
+            role     TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (slot_id, role)
+        );",
     )?;
     Ok(())
 }

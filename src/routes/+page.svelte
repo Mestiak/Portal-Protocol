@@ -17,10 +17,8 @@
   import ExternalTab from "./ExternalTab.svelte";
   import AnalyticsDashboard from "./AnalyticsDashboard.svelte";
   import ApiTracker from "./ApiTracker.svelte";
-  import SquadPlannerModal from "./SquadPlannerModal.svelte";
-  import SquadPlanCard from "./SquadPlanCard.svelte";
+  import PlannerTab from "./PlannerTab.svelte";
   import { PROFESSIONS, ELITE_SPEC_ICONS, SPEC_CORE, PROFESSION_GROUPS } from "../lib/professionData";
-  import { type SquadPlan, newPlan, newFolder, newRoster, findPlan, upsertPlan, removePlan, resolveWingLabel, normalizeSquadPlans } from "../lib/squadPlanner";
   import { APP_FONTS, DEFAULT_FONT_ID, fontStack, ensureGoogleFontsLink } from "../lib/fonts";
   import "../app.css";
 
@@ -3317,18 +3315,9 @@
   let subFolderId = $state<string | null>(null);
 
   // ─── Squad Planner ──────────────────────────────────────────────────────
-  // Feature flag: set true to restore the Planner tab/UI.
+  // This flag gates both nav entries and the view. The tab is implemented but
+  // hidden until it is reviewed and released; set it to true to show it again.
   const SHOW_SQUAD_PLANNER = false;
-  let squadPlans = $state<SquadPlan[]>([]);
-  let editingPlan = $state<SquadPlan | null>(null); // null = modal closed
-  let creatingPlan = $state(false);
-  let squadFolderStack = $state<SquadPlan[]>([]); // breadcrumb of opened folders
-  // True only after loadConfig() has populated `squadPlans` from disk at least once.
-  // Guards the autosave effect so the empty pre-load `[]` state can never be written
-  // back over (and wipe) real persisted plans. See persistConfig() guard below.
-  let squadPlansLoaded = $state(false);
-  // True when a folder is currently open (comp being edited inherits its wing context).
-  let inFolder = $derived(squadFolderStack.length > 0);
 
   // Full history (all logs, unfiltered) loaded once when the app opens. Filtering
   // + pagination happen client-side via `filteredHistory` / `pagedHistory` so the
@@ -5443,49 +5432,7 @@
     activeReplayUrl = null;
   }
 
-  // ─── Squad Planner handlers ────────────────────────────────────────────────
-  function savePlan(p: SquadPlan) {
-    // If we're inside a folder, write the saved plan into that folder's children
-    // (new child) or replace it in place (edit). Otherwise operate on root.
-    if (squadFolderStack.length) {
-      const folder = squadFolderStack[squadFolderStack.length - 1];
-      const children = upsertPlan(folder.children ?? [], p);
-      const updatedFolder = { ...folder, children };
-      squadPlans = upsertPlan(squadPlans, updatedFolder);
-      // keep the breadcrumb reference in sync
-      squadFolderStack = squadFolderStack.map((f) => (f.id === folder.id ? updatedFolder : f));
-    } else {
-      squadPlans = upsertPlan(squadPlans, p);
-    }
-    editingPlan = null;
-    creatingPlan = false;
-    persistConfig();
-  }
-  function deletePlan(id: string) {
-    squadPlans = removePlan(squadPlans, id);
-    squadFolderStack = squadFolderStack.filter((f) => f.id !== id);
-    persistConfig();
-  }
-  function duplicatePlan(p: SquadPlan) {
-    const c = JSON.parse(JSON.stringify(p)) as SquadPlan;
-    c.id = crypto.randomUUID();
-    c.name = p.name + " (copy)";
-    c.createdAt = c.updatedAt = Date.now();
-    if (squadFolderStack.length) {
-      const folder = squadFolderStack[squadFolderStack.length - 1];
-      const children = upsertPlan(folder.children ?? [], c);
-      squadPlans = upsertPlan(squadPlans, { ...folder, children });
-    } else {
-      squadPlans = upsertPlan(squadPlans, c);
-    }
-    persistConfig();
-  }
-
   async function persistConfig() {
-    // Guard: never write back the empty pre-load `[]` state. Before loadConfig()
-    // has populated `squadPlans`, an autosave firing here would overwrite real
-    // on-disk plans with an empty list and silently wipe them across a restart.
-    if (!squadPlansLoaded) return;
     try {
       await invoke("save_config", {
         newConfig: {
@@ -5516,7 +5463,6 @@
           app_font,
           app_sidebar_open: sidebarOpen,
           gw2_accounts: $state.snapshot(gw2_accounts),
-          squad_plans: $state.snapshot(squadPlans),
         }
       });
     } catch (err) {
@@ -5896,15 +5842,6 @@ async function testWebhook(wh: any) {
         ...s,
         subfolders: s.subfolders ?? []
       }));
-      squadPlans = normalizeSquadPlans((config.squad_plans ?? []).map((p: any) => ({
-        ...p,
-        subgroups: (p.subgroups ?? []).map((g: any) => ({
-          ...g,
-          slots: (g.slots ?? []).map((s: any) => ({ id: s.id ?? crypto.randomUUID(), roles: s.roles ?? [], ...s }))
-        }))
-      })));
-      suppressDirty = true;
-      squadPlansLoaded = true;
 
       gw2_accounts = config.gw2_accounts ?? [];
       configLoaded = true;
@@ -5945,10 +5882,6 @@ async function testWebhook(wh: any) {
     JSON.stringify(gw2_accounts);
     JSON.stringify(discord_webhooks);
     if (!configLoaded) return;
-    // Don't autosave the empty pre-load state back over real disk data (would wipe
-    // persisted plans). squadPlansLoaded flips true only after loadConfig() has
-    // hydrated squadPlans from disk.
-    if (!squadPlansLoaded) return;
     if (isSaving) return;
     if (suppressDirty) { suppressDirty = false; suppressDirtyToast = false; return; }
 
@@ -5993,7 +5926,6 @@ async function testWebhook(wh: any) {
           app_font,
           app_sidebar_open: sidebarOpen,
           gw2_accounts: $state.snapshot(gw2_accounts),
-          squad_plans: $state.snapshot(squadPlans),
         },
       });
       saveMessage = "Settings saved and watcher updated!";
@@ -7992,79 +7924,8 @@ async function testWebhook(wh: any) {
       {/if}
       </div>
     {:else if SHOW_SQUAD_PLANNER && activeTab === "squad"}
-      {@const currentLevel = squadFolderStack.length
-        ? (squadFolderStack[squadFolderStack.length - 1].children ?? [])
-        : squadPlans}
-      {@const inFolder = squadFolderStack.length > 0}
-      <div class="squad-planner-view" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
-        <div class="squad-planner-header">
-          <div>
-            <h2 class="squad-planner-h2">Squad Planner</h2>
-            <p class="squad-planner-sub">
-              {inFolder
-                ? "This folder holds compositions. Click a card to open or edit it."
-                : "Build and save squad compositions. Click New Composition to create a folder, then add rosters inside."}
-            </p>
-            {#if inFolder}
-              <div class="squad-breadcrumb">
-                <button class="squad-crumb" onclick={() => (squadFolderStack = [])}>Squad Planner</button>
-                {#each squadFolderStack as f, fi (f.id)}
-                  <span class="squad-crumb-sep">/</span>
-                  {#if fi === squadFolderStack.length - 1}
-                    <span class="squad-crumb current">{f.name}</span>
-                  {:else}
-                    <button class="squad-crumb" onclick={() => (squadFolderStack = squadFolderStack.slice(0, fi + 1))}>{f.name}</button>
-                  {/if}
-                {/each}
-              </div>
-            {/if}
-          </div>
-          <button class="squad-new-btn" onclick={() => {
-            if (inFolder) {
-              // Folders must never be nested inside other folders. Inside a folder,
-              // "New Composition" can only create a roster — not a subfolder.
-              editingPlan = newRoster("New Composition");
-            } else {
-              editingPlan = newFolder("New Folder");
-            }
-            creatingPlan = true;
-          }}>
-            <i class="fa-solid fa-plus"></i> New Composition
-          </button>
-        </div>
-
-        {#if currentLevel.length === 0}
-          <div class="squad-empty">
-            <i class="fa-solid fa-users"></i>
-            <p>
-              {#if inFolder}
-                No compositions in this folder yet. Click <strong class="squad-empty-strong">New Composition</strong> to add one.
-              {:else}
-                No compositions yet. Click <strong class="squad-empty-strong">New Composition</strong> to build your first squad.
-              {/if}
-            </p>
-          </div>
-        {:else}
-          <div class="squad-grid">
-            {#each currentLevel as plan (plan.id)}
-              <SquadPlanCard
-                {plan}
-                onOpen={() => {
-                  if (plan.kind === "folder" || (plan.children?.length ?? 0) > 0) squadFolderStack = [...squadFolderStack, plan];
-                  else { editingPlan = JSON.parse(JSON.stringify(plan)) as SquadPlan; creatingPlan = false; }
-                }}
-                onEdit={() => {
-                  editingPlan = JSON.parse(JSON.stringify(plan)) as SquadPlan; creatingPlan = false;
-                }}
-                onDuplicate={() => duplicatePlan(plan)}
-                onDelete={() => deletePlan(plan.id)}
-              />
-            {/each}
-          </div>
-        {/if}
-
-        </div>
-        {:else if activeTab === "tracker"}
+      <PlannerTab prefersReducedMotion={prefersReducedMotion} />
+    {:else if activeTab === "tracker"}
       <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <AnalyticsDashboard logs={allHistory} onRefreshHistory={loadFullHistory} isLoading={isHistoryLoading} />
       </div>
@@ -9674,15 +9535,6 @@ async function testWebhook(wh: any) {
       </button>
     {/each}
   </div>
-{/if}
-
-{#if editingPlan}
-  <SquadPlannerModal
-    plan={editingPlan}
-    onSave={(p) => savePlan(p)}
-    onCancel={() => { editingPlan = null; creatingPlan = false; }}
-    encounterContext={inFolder ? resolveWingLabel(squadFolderStack[squadFolderStack.length - 1]?.encounterTag) : undefined}
-  />
 {/if}
 
 {#if statsModal}

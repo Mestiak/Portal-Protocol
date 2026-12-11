@@ -4,6 +4,7 @@
 
 mod config;
 mod db;
+mod squad_planner;
 mod external;
 mod history_filter;
 mod ei_ids;
@@ -1338,6 +1339,7 @@ pub fn run() {
             install_panic_logger();
 
             let app_handle = app.handle().clone();
+            let _ = crate::squad_planner::migrate_squad_plans_from_config(app_handle.clone());
             // Capture a global handle so sync code (e.g. the dps.report outage flag
             // flip) can spawn async recovery work without threading an AppHandle through.
             crate::uploader::set_app_handle(app_handle.clone());
@@ -1498,6 +1500,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            crate::squad_planner::list_squad_plans,
+            crate::squad_planner::save_squad_plan,
+            crate::squad_planner::delete_squad_plan,
+            crate::squad_planner::duplicate_squad_plan,
+            crate::squad_planner::migrate_squad_plans_from_config,
             get_watcher_status,
             stop_watcher,
             trigger_manual_upload,

@@ -316,7 +316,8 @@ function playerAllDps(p: Json): number {
   return typeof d === "number" ? Math.round(d) : 0;
 }
 
-const MALICE_ID = 25645;
+// EI's SpeciesIDs.cs: 25747 = Malicious Shadow (Normal), 25645 = CM variant.
+const MALICE_IDS = new Set<number>([25645, 25747]);
 const GLUTTONY_ID = 70253;
 
 // Mesmer-family professions — scope for skill overrides below. Includes the new
@@ -393,7 +394,7 @@ export function extractMechanics(logData: Json, bossName: string, localRevealedS
   const key = (bossName || "").toLowerCase();
   const hasMaliceShadow =
     Array.isArray(logData.targets) &&
-    logData.targets.some((t: Json) => t && t.id === MALICE_ID);
+    logData.targets.some((t: Json) => t && MALICE_IDS.has(t.id));
   const isCerus = key.includes("cerus") || key.includes("febe") || hasMaliceShadow;
   if (isCerus) return extractCerus(logData);
   if (key.includes("ura")) return extractUra(logData);
@@ -1811,7 +1812,7 @@ function extractCerus(logData: Json): MechanicReport {
   const maliceTargets: { index: number; name: string }[] = [];
   if (logData.targets) {
     logData.targets.forEach((t: Json, index: number) => {
-      if (t && t.id === MALICE_ID) maliceTargets.push({ index, name: t.name || "Malicious Shadow" });
+      if (t && MALICE_IDS.has(t.id)) maliceTargets.push({ index, name: t.name || "Malicious Shadow" });
     });
   }
 
@@ -2122,7 +2123,7 @@ function extractCerus(logData: Json): MechanicReport {
       });
       let seenAt: Record<string, number> = {};
       globalReached = (logData.targets || [])
-        .filter((t: Json) => t.id === MALICE_ID && t.combatReplayData && t.combatReplayData.positions && t.combatReplayData.positions[0])
+        .filter((t: Json) => MALICE_IDS.has(t.id) && t.combatReplayData && t.combatReplayData.positions && t.combatReplayData.positions[0])
         .map((t: Json, idx: number) => {
           const crd = t.combatReplayData;
           const start = crd.start || 0;

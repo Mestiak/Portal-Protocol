@@ -43,6 +43,8 @@
 
   // Profession picker
   let picker = $state<{ sg: number; slot: number; step: "core" | "spec"; coreId?: number } | null>(null);
+  let activeCore = $state<number | null>(null);
+  let activeSpec = $state<number | null>(null);
   let dragSrc = $state<{ sg: number; slot: number } | null>(null);
   let dropTarget = $state<string | null>(null);
 
@@ -560,7 +562,12 @@
             {#if picker.step === "core"}
               <div class="prof-grid">
                 {#each PROFESSION_GROUPS as g (g.id)}
-                  <button class="prof-cell" onclick={() => pickCore(g.id)}>
+                  <button
+                    class="prof-cell"
+                    class:active={activeCore === g.id}
+                    style={`--pcolor:${activeCore === g.id ? PROFESSIONS[g.id]?.color ?? '#444' : 'transparent'}`}
+                    onclick={() => { pickCore(g.id); activeCore = g.id; activeSpec = null; }}
+                  >
                     <img src={PROFESSIONS[g.id]?.icon} alt="" />
                     {PROFESSIONS[g.id]?.name}
                   </button>
@@ -569,13 +576,18 @@
             {:else}
               <div class="prof-grid">
                 {#each PROFESSION_GROUPS.find((g) => g.id === picker?.coreId)?.specs ?? [] as spec (spec.id)}
-                  <button class="prof-cell" onclick={() => assignProfession(picker!.coreId!, spec.id)}>
+                  <button
+                    class="prof-cell"
+                    class:active={activeSpec === spec.id}
+                    style={`--pcolor:${activeSpec === spec.id ? PROFESSIONS[PROFESSION_GROUPS.find((g) => g.id === picker?.coreId)?.id ?? 0]?.color ?? '#444' : 'transparent'}`}
+                    onclick={() => { assignProfession(picker!.coreId!, spec.id); activeCore = picker!.coreId!; activeSpec = spec.id; }}
+                  >
                     <img src={spec.icon} alt="" />
                     {spec.name}
                   </button>
                 {/each}
                 {#if PROFESSION_GROUPS.find((g) => g.id === picker?.coreId)?.specs?.length}
-                  <button class="prof-cell" onclick={() => assignProfession(picker!.coreId!)}>
+                  <button class="prof-cell" onclick={() => { assignProfession(picker!.coreId!); activeCore = picker!.coreId!; activeSpec = null; }}>
                     <i class="fa-solid fa-user"></i>
                     Core
                   </button>
@@ -847,20 +859,20 @@
     opacity: 0.5;
   }
   .slot-chip-prof {
-    width: 70%;
-    height: 70%;
-    object-fit: contain;
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6));
-  }
-  .slot-icons {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-  }
-  .slot-icon {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
+      width: 44px;
+      height: 44px;
+      object-fit: contain;
+      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6));
+    }
+    .slot-icons {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .slot-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
     background: rgba(0, 0, 0, 0.72);
     border: 1px solid rgba(255, 255, 255, 0.35);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
@@ -1042,9 +1054,18 @@
     background: color-mix(in srgb, var(--accent) 14%, transparent);
     transform: translateY(-2px);
   }
+  .prof-cell.active {
+    border-color: var(--pcolor, var(--accent));
+    background: color-mix(in srgb, var(--pcolor, #444) 10%, transparent);
+    transform: translateY(-2px);
+    box-shadow: 0 0 0 2px var(--pcolor, var(--accent)), 0 0 0 3px color-mix(in srgb, var(--pcolor, #444) 35%, transparent);
+  }
+  .prof-cell.active:hover {
+    background: color-mix(in srgb, var(--pcolor, #444) 13%, transparent);
+  }
   .prof-cell img {
-    width: 38px;
-    height: 38px;
+    width: 46px;
+    height: 46px;
     object-fit: contain;
   }
 
