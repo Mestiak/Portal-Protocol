@@ -2321,9 +2321,11 @@ pub fn parse_is_cm(bytes: &[u8]) -> Option<bool> {
 
     // Bosses whose CM mode is determined by EI via buffs/skills/species presence
     // rather than a simple max-HP threshold or statechange 35. The local generic
-    // scan is unreliable for these, so defer to EI's isCM (return None).
+    // scan is unreliable for these, so defer to EI's isCM (return None). Some
+    // raids use separate species IDs per mode, so include every variant.
     match boss_id {
-        43974 | 16253 | 16235 | 24033 | 25413 | 25415 | 25419 | 23957 | 25705 | 24266 | 21105 | 21089 | 19767 => {
+        43974 | 16253 | 16235 | 24033 | 25413 | 25414 | 25415 | 25416 | 25419 | 25423
+        | 23957 | 25705 | 24266 | 21105 | 21089 | 19767 => {
             return None;
         }
         _ => {}
@@ -3750,3 +3752,46 @@ mod quick_play_tests {
         }
 
 
+
+#[cfg(test)]
+mod cm_detection_tests {
+    use super::parse_is_cm;
+
+    fn push_event(data: &mut Vec<u8>, value: u32) {
+        let mut ev = vec![0u8; 64];
+        ev[8..16].copy_from_slice(&2000u64.to_le_bytes());
+        ev[16..24].copy_from_slice(&2000u64.to_le_bytes());
+        ev[24..28].copy_from_slice(&value.to_le_bytes());
+        ev[56] = 35;
+        data.extend_from_slice(&ev);
+    }
+
+    fn build_evtc_with_boss_and_35_events(boss_id: u16, values: &[u32]) -> Vec<u8> {
+        let mut data = b"EVTC".to_vec();
+        data.extend_from_slice(&[0u8; 8]);
+        data.push(1);
+        data.extend_from_slice(&boss_id.to_le_bytes());
+        data.push(0);
+        data.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut agent = vec![0u8; 96];
+        agent[0..8].copy_from_slice(&2000u64.to_le_bytes());
+        data.extend_from_slice(&agent);
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        for value in values {
+            push_event(&mut data, *value);
+        }
+        data
+    }
+
+    #[test]
+    fn raid_strike_cm_species_ids_defer_to_ei() {
+        // The real logs have 35=false before 35=true; this mirrors that pattern
+        // so the generic scan cannot settle the mode locally.
+        for id in [25413u16, 25414, 25415, 25416, 25419, 25423] {
+            let data = build_evtc_with_boss_and_35_events(id, &[0, 1]);
+            assert_eq!(parse_is_cm(&data), None, "boss id {id}");
+        }
+    }
+}
