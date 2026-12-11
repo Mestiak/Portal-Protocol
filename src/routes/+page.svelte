@@ -8750,7 +8750,7 @@ async function testWebhook(wh: any) {
                                       {:else if modeBackfillStatus.defaults_done && modeBackfillStatus.ei_done}
                                         Safe pass and optional EI pass complete.
                                       {:else if modeBackfillStatus.defaults_done}
-                                        Safe pass complete. {modeBackfillStatus.remaining_ei} record(s) still need the optional Elite Insights pass to determine LCM.
+                                        Safe pass complete. {modeBackfillStatus.remaining_ei} record(s) still need LCM data; this safe pass does not run Elite Insights.
                                       {:else}
                                         No safe pass has run yet. Local-only: reads .evtc files and boss rules. It does not call dps.report or Elite Insights.
                                       {/if}
