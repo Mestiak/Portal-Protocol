@@ -1930,6 +1930,29 @@ pub fn cancel_mode_backfill() {
     MODE_BACKFILL_CANCELLED.store(true, Ordering::Relaxed);
 }
 
+#[derive(serde::Serialize)]
+pub struct ModeBackfillRuntimeState {
+    pub running: bool,
+    pub canceled: bool,
+}
+
+#[tauri::command]
+pub fn get_mode_backfill_runtime() -> ModeBackfillRuntimeState {
+    ModeBackfillRuntimeState {
+        running: MODE_BACKFILL_RUNNING.load(Ordering::Relaxed),
+        canceled: MODE_BACKFILL_CANCELLED.load(Ordering::Relaxed),
+    }
+}
+
+/// Clear a stuck run flag without touching history. Only the UI's explicit
+/// "reset stuck state" action calls this; a normal command completion clears
+/// the guard through its Drop impl.
+#[tauri::command]
+pub fn reset_mode_backfill_guard() {
+    MODE_BACKFILL_RUNNING.store(false, Ordering::Relaxed);
+    MODE_BACKFILL_CANCELLED.store(true, Ordering::Relaxed);
+}
+
 #[tauri::command]
 pub fn get_mode_backfill_status(app: AppHandle) -> ModeBackfillResult {
     let cfg = crate::config::load_config(&app);

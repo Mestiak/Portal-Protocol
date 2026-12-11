@@ -260,7 +260,12 @@
   let modeBackfillBusy = $state<"" | "dry" | "apply" | "canceling">("");
   let showModeBackfillConfirm = $state(false);
   let modeBackfillBackupPath = $state<string | null>(null);
-  let modeBackfillBackupError = $state("");
+    let modeBackfillBackupError = $state("");
+    let modeBackfillStartedAt = $state(0);
+    let modeBackfillStuck = $state(false);
+    let modeBackfillBackendStuck = $state(false);
+    let modeBackfillResetArmed = $state(false);
+    let modeBackfillStuckTimer: ReturnType<typeof setTimeout> | null = null;
   let showClearHistoryModal = $state(false);
   let showCloseBackupModal = $state(false);
   let isClosing = $state(false);
@@ -6077,28 +6082,82 @@ async function testWebhook(wh: any) {
     }
   }
 
-  async function runModeBackfillDryRun() {
-    if (modeBackfillBusy !== "") return;
-    modeBackfillBusy = "dry";
-    modeBackfillProgress = null;
-    modeBackfillDryRun = null;
-    modeBackfillBackupPath = null;
-    modeBackfillBackupError = "";
-    try {
-      modeBackfillDryRun = await invoke<ModeBackfillResult>("backfill_mode_history", {
-        args: {
-          allowEi: false,
-          dryRun: true,
-          force: false,
-        },
-      });
-      await refreshModeBackfillStatus();
-    } catch (e) {
-      showToast(`Dry run failed: ${e}`);
-    } finally {
-      modeBackfillBusy = "";
+  function beginModeBackfill(kind: "dry" | "apply") {
+      modeBackfillBusy = kind;
+      modeBackfillProgress = null;
+      modeBackfillStartedAt = Date.now();
+      modeBackfillStuck = false;
+      modeBackfillResetArmed = false;
+      if (modeBackfillStuckTimer) clearTimeout(modeBackfillStuckTimer);
+      modeBackfillStuckTimer = setTimeout(() => {
+        if (modeBackfillBusy === kind && !modeBackfillProgress) {
+          modeBackfillStuck = true;
+        }
+      }, 8000);
     }
-  }
+
+    function endModeBackfillWatch() {
+      if (modeBackfillStuckTimer) {
+        clearTimeout(modeBackfillStuckTimer);
+        modeBackfillStuckTimer = null;
+      }
+      modeBackfillStuck = false;
+      modeBackfillResetArmed = false;
+    }
+
+    async function resetModeBackfill() {
+      if (!modeBackfillResetArmed) {
+        modeBackfillResetArmed = true;
+        showToast("Click again to reset the stuck backfill lock.");
+        return;
+      }
+      modeBackfillResetArmed = false;
+            try {
+              await invoke("reset_mode_backfill_guard");
+              modeBackfillBusy = "";
+              modeBackfillProgress = null;
+              modeBackfillDryRun = null;
+              modeBackfillBackupPath = null;
+              modeBackfillBackupError = "";
+              modeBackfillBackendStuck = false;
+              await refreshModeBackfillStatus();
+              showToast("Stuck backfill state reset. Run a dry run again.", "success");
+            } catch (e) {
+              showToast(`Reset failed: ${e}`);
+            }
+    }
+
+    async function runModeBackfillDryRun() {
+      if (modeBackfillBusy !== "") return;
+      beginModeBackfill("dry");
+      modeBackfillDryRun = null;
+      modeBackfillBackupPath = null;
+      modeBackfillBackupError = "";
+      try {
+        modeBackfillDryRun = await invoke<ModeBackfillResult>("backfill_mode_history", {
+          args: {
+            allowEi: false,
+            dryRun: true,
+            force: false,
+          },
+        });
+        await refreshModeBackfillStatus();
+      } catch (e) {
+              const message = String(e);
+              if (message.includes("already running")) {
+                modeBackfillBackendStuck = true;
+                showToast(
+                  "A previous backfill is still marked active. Use Reset stuck state, then run a dry run again.",
+                  "default",
+                );
+              } else {
+                showToast(`Dry run failed: ${e}`);
+              }
+            } finally {
+        endModeBackfillWatch();
+        modeBackfillBusy = "";
+      }
+    }
 
   function openModeBackfillConfirm() {
     if (!modeBackfillDryRun || modeBackfillDryRun.fixed === 0) {
@@ -6122,37 +6181,46 @@ async function testWebhook(wh: any) {
   }
 
   async function startModeBackfillApply() {
-    if (!modeBackfillDryRun || !modeBackfillBackupPath) return;
-    showModeBackfillConfirm = false;
-    modeBackfillBusy = "apply";
-    modeBackfillProgress = null;
-    try {
-      const res = await invoke<ModeBackfillResult>("backfill_mode_history", {
-        args: {
-          allowEi: false,
-          dryRun: false,
-          force: true,
-        },
-      });
-      modeBackfillDryRun = null;
-      if (res.canceled) {
-        showToast(
-          `Stopped after ${res.processed} records; ${res.fixed} updated. ${res.remaining_ei} EI record(s) remain.`,
-          "default",
-        );
-      } else {
-        showToast(
-          `Safe pass complete: ${res.fixed} record(s) updated. ${res.remaining_ei} EI record(s) need the optional EI pass.`,
-          "success",
-        );
+      if (!modeBackfillDryRun || !modeBackfillBackupPath) return;
+      showModeBackfillConfirm = false;
+      beginModeBackfill("apply");
+      try {
+        const res = await invoke<ModeBackfillResult>("backfill_mode_history", {
+          args: {
+            allowEi: false,
+            dryRun: false,
+            force: true,
+          },
+        });
+        modeBackfillDryRun = null;
+        if (res.canceled) {
+          showToast(
+            `Stopped after ${res.processed} records; ${res.fixed} updated. ${res.remaining_ei} EI record(s) remain.`,
+            "default",
+          );
+        } else {
+          showToast(
+            `Safe pass complete: ${res.fixed} record(s) updated. ${res.remaining_ei} EI record(s) need the optional EI pass.`,
+            "success",
+          );
+        }
+        await refreshModeBackfillStatus();
+      } catch (e) {
+              const message = String(e);
+              if (message.includes("already running")) {
+                modeBackfillBackendStuck = true;
+                showToast(
+                  "A previous backfill is still marked active. Use Reset stuck state, then run a dry run again.",
+                  "default",
+                );
+              } else {
+                showToast(`Apply failed: ${e}`);
+              }
+            } finally {
+        endModeBackfillWatch();
+        modeBackfillBusy = "";
       }
-      await refreshModeBackfillStatus();
-    } catch (e) {
-      showToast(`Apply failed: ${e}`);
-    } finally {
-      modeBackfillBusy = "";
     }
-  }
 
   async function cancelModeBackfill() {
     try {
@@ -8717,7 +8785,25 @@ async function testWebhook(wh: any) {
               {#if modeBackfillBackupError}
                 <div style="font-size: 10px; color: #fca5a5; margin-top: 4px;">{modeBackfillBackupError}</div>
               {/if}
-              {#if modeBackfillProgress && modeBackfillBusy !== ""}
+              {#if modeBackfillBackendStuck || (modeBackfillBusy !== "" && !modeBackfillProgress)}
+                              <div style="margin-top: 6px; font-size: 11px; color: var(--text-muted);" role="status" aria-live="polite">
+                                <div style="display: flex; align-items: center; gap: 6px;">
+                                  <i class="fa-solid fa-circle-notch fa-spin"></i>
+                                  <span>{modeBackfillBusy === "apply" ? "Applying safe pass..." : "Checking local logs..."}</span>
+                                </div>
+                                {#if modeBackfillStuck || modeBackfillBackendStuck}
+                                  <div style="margin-top: 4px; color: #fcd34d;">
+                                    {modeBackfillBackendStuck
+                                      ? "A previous backfill is still marked active."
+                                      : "Still waiting after 8s. This usually means a previous run did not release its lock."}
+                                  </div>
+                                  <button type="button" class="cache-export-btn" style="margin-top: 6px; padding: 4px 10px; font-size: 10px;" onclick={resetModeBackfill}>
+                                    <i class="fa-solid fa-rotate-left" style="margin-right: 4px;"></i>
+                                    {modeBackfillResetArmed ? "Click again to confirm reset" : "Reset stuck state"}
+                                  </button>
+                                {/if}
+                              </div>
+                            {:else if modeBackfillProgress && modeBackfillBusy !== ""}
                 <div style="margin-top: 6px;" role="status" aria-live="polite">
                   <div style="display: flex; justify-content: space-between; gap: 10px; font-size: 10px; color: var(--text-muted);">
                     <span>{modeBackfillProgress.phase === "ei" ? "Running EI" : "Checking local logs"}</span>
