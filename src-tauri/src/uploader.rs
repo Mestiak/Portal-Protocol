@@ -1431,6 +1431,10 @@ pub struct ModeBackfillArgs {
     /// allow_ei is true; the UI uses a bounded batch so a long parse is resumable.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Run even when the one-time safe pass is already marked complete. Used by
+    /// the UI after a dry run that found pending changes.
+    #[serde(default)]
+    pub force: bool,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -1599,7 +1603,7 @@ fn apply_mode_defaults(rec: &mut UploadRecord) -> bool {
     // LCM: non-eligible bosses are never LCM. For LCM-eligible bosses, only a
     // local true is safe here; false/None is left for the EI pass.
     if !lcm_ok {
-        if rec.is_lcm.is_none() {
+        if rec.is_lcm.is_none() || rec.is_lcm == Some(true) {
             rec.is_lcm = Some(false);
             rec.lcm_source = Some("allowlist".into());
             changed = true;
@@ -1888,7 +1892,10 @@ pub async fn backfill_mode_history(
     MODE_BACKFILL_CANCELLED.store(false, Ordering::Relaxed);
 
     // The safe pass is a one-time migration; don't repeat it on every launch.
-    if !args.allow_ei && crate::config::load_config(&app).mode_backfill_defaults_done {
+    // Dry runs and explicit forced applies are allowed after completion.
+    if !args.allow_ei && !args.dry_run && !args.force
+        && crate::config::load_config(&app).mode_backfill_defaults_done
+    {
         return Ok(ModeBackfillResult {
             defaults_done: true,
             ei_done: crate::config::load_config(&app).mode_backfill_ei_done,
@@ -1948,6 +1955,7 @@ pub async fn repair_history_cm_flags(app: AppHandle) {
     let args = ModeBackfillArgs {
         allow_ei: false,
         limit: None,
+        force: false,
         dry_run: false,
     };
     let _ = backfill_mode_history(app, args).await;

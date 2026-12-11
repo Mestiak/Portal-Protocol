@@ -25,6 +25,28 @@
   // Load the webfonts as soon as the UI starts, independent of config load.
   ensureGoogleFontsLink();
 
+  type ModeBackfillResult = {
+    defaults_done: boolean;
+    ei_done: boolean;
+    processed: number;
+    fixed: number;
+    ei_attempted: number;
+    ei_resolved: number;
+    ei_failed: number;
+    remaining_ei: number;
+    canceled: boolean;
+  };
+
+  type ModeBackfillProgress = {
+    phase: string;
+    processed: number;
+    total: number;
+    fixed: number;
+    current_boss: string;
+    remaining_ei: number;
+    done: boolean;
+  };
+
   // Preset accent colors for the Appearance palette (click = instant re-skin).
   const ACCENT_PRESETS = [
     "#6366f1", // indigo (default)
@@ -232,6 +254,13 @@
   let historyDbReclaimable = $state<number>(0);
   let historyDbIntegrity = $state<boolean | null>(null);
   let dbMaintBusy = $state<string>("");
+  let modeBackfillStatus = $state<ModeBackfillResult | null>(null);
+  let modeBackfillDryRun = $state<ModeBackfillResult | null>(null);
+  let modeBackfillProgress = $state<ModeBackfillProgress | null>(null);
+  let modeBackfillBusy = $state<"" | "dry" | "apply" | "canceling">("");
+  let showModeBackfillConfirm = $state(false);
+  let modeBackfillBackupPath = $state<string | null>(null);
+  let modeBackfillBackupError = $state("");
   let showClearHistoryModal = $state(false);
   let showCloseBackupModal = $state(false);
   let isClosing = $state(false);
@@ -4611,6 +4640,7 @@
     // unlistenRepair removed - repair badge feature deprecated
     let unlistenQueue: (() => void) | null = null;
     let unlistenVloxx: (() => void) | null = null;
+    let unlistenModeBackfill: (() => void) | null = null;
     let disposed = false;
 
     // Live progress for the launch-time CM/LCM Mode-flag self-heal. Shows a banner
@@ -4658,6 +4688,7 @@
       }, 60 * 60 * 1000);
 
       await loadFullHistory();
+      await refreshModeBackfillStatus();
       // Restore the persisted Feed ordering from feed.json (resolved against history).
       await reseedFeed();
       loadCaptureSession();
@@ -4839,11 +4870,16 @@
         vloxxLcmNotice = true;
       });
 
+      unlistenModeBackfill = await listen<ModeBackfillProgress>("mode_backfill_progress", (event) => {
+        modeBackfillProgress = event.payload;
+      });
+
       if (disposed) {
         unlistenUpload?.();
         unlistenDrag?.();
         unlistenQueue?.();
         unlistenVloxx?.();
+        unlistenModeBackfill?.();
       }
 
       })();
@@ -4859,6 +4895,7 @@
         unlistenDrag?.();
         unlistenQueue?.();
         unlistenVloxx?.();
+        unlistenModeBackfill?.();
 
         if (updatePollInterval !== null) clearInterval(updatePollInterval);
         if (statusInterval) clearInterval(statusInterval);
@@ -6029,6 +6066,96 @@ async function testWebhook(wh: any) {
       }
     } catch (e) {
       console.error("Failed to query EI HTML cache size:", e);
+    }
+  }
+
+  async function refreshModeBackfillStatus() {
+    try {
+      modeBackfillStatus = await invoke<ModeBackfillResult>("get_mode_backfill_status");
+    } catch (e) {
+      console.error("Failed to query mode backfill status:", e);
+    }
+  }
+
+  async function runModeBackfillDryRun() {
+    if (modeBackfillBusy !== "") return;
+    modeBackfillBusy = "dry";
+    modeBackfillProgress = null;
+    modeBackfillDryRun = null;
+    modeBackfillBackupPath = null;
+    modeBackfillBackupError = "";
+    try {
+      modeBackfillDryRun = await invoke<ModeBackfillResult>("backfill_mode_history", {
+        allowEi: false,
+        dryRun: true,
+        force: false,
+      });
+      await refreshModeBackfillStatus();
+    } catch (e) {
+      showToast(`Dry run failed: ${e}`);
+    } finally {
+      modeBackfillBusy = "";
+    }
+  }
+
+  function openModeBackfillConfirm() {
+    if (!modeBackfillDryRun || modeBackfillDryRun.fixed === 0) {
+      showToast("Run a dry run first, or there are no changes to apply.");
+      return;
+    }
+    modeBackfillBackupPath = null;
+    modeBackfillBackupError = "";
+    showModeBackfillConfirm = true;
+  }
+
+  async function backupForModeBackfill() {
+    try {
+      modeBackfillBackupPath = await invoke<string>("backup_history_db");
+      modeBackfillBackupError = "";
+      showToast("Backup saved. You can apply the changes.", "success");
+    } catch (e) {
+      modeBackfillBackupError = String(e);
+      showToast(`Backup failed: ${e}`);
+    }
+  }
+
+  async function startModeBackfillApply() {
+    if (!modeBackfillDryRun || !modeBackfillBackupPath) return;
+    showModeBackfillConfirm = false;
+    modeBackfillBusy = "apply";
+    modeBackfillProgress = null;
+    try {
+      const res = await invoke<ModeBackfillResult>("backfill_mode_history", {
+        allowEi: false,
+        dryRun: false,
+        force: true,
+      });
+      modeBackfillDryRun = null;
+      if (res.canceled) {
+        showToast(
+          `Stopped after ${res.processed} records; ${res.fixed} updated. ${res.remaining_ei} EI record(s) remain.`,
+          "default",
+        );
+      } else {
+        showToast(
+          `Safe pass complete: ${res.fixed} record(s) updated. ${res.remaining_ei} EI record(s) need the optional EI pass.`,
+          "success",
+        );
+      }
+      await refreshModeBackfillStatus();
+    } catch (e) {
+      showToast(`Apply failed: ${e}`);
+    } finally {
+      modeBackfillBusy = "";
+    }
+  }
+
+  async function cancelModeBackfill() {
+    try {
+      await invoke("cancel_mode_backfill");
+      modeBackfillBusy = "canceling";
+    } catch (e) {
+      showToast(`Could not cancel: ${e}`);
     }
   }
 
@@ -8536,6 +8663,80 @@ async function testWebhook(wh: any) {
               </span>
             </div>
 
+            <!-- CM / LCM / Quick Play backfill -->
+            <div style="display: flex; flex-direction: column; gap: 6px; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+                <div>
+                  <div style="font-size: 13px; font-weight: 600; color: var(--text);">CM / LCM / Quick Play Backfill</div>
+                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
+                    {#if modeBackfillStatus === null}
+                      Checking safe-pass status…
+                    {:else if modeBackfillStatus.defaults_done && modeBackfillStatus.ei_done}
+                      Safe pass complete. Optional EI pass complete.
+                    {:else if modeBackfillStatus.defaults_done}
+                      Safe pass complete. Optional EI pass pending for {modeBackfillStatus.remaining_ei} record(s).
+                    {:else}
+                      Safe pass not run yet. Local-only: reads .evtc files and eligibility rules; no dps.report or EI.
+                    {/if}
+                  </div>
+                </div>
+              </div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px;">
+                <button type="button" class="cache-export-btn" disabled={modeBackfillBusy !== ""} onclick={() => void runModeBackfillDryRun()}>
+                  <i class="fa-solid fa-flask" style="margin-right: 4px;"></i> {modeBackfillBusy === "dry" ? "Checking…" : "Check what would change"}
+                </button>
+                <button
+                  type="button"
+                  class="cache-export-btn"
+                  disabled={modeBackfillBusy !== "" || !modeBackfillDryRun || modeBackfillDryRun.fixed === 0}
+                  onclick={openModeBackfillConfirm}
+                  title={!modeBackfillDryRun ? "Run a dry run first" : modeBackfillDryRun.fixed === 0 ? "There are no changes to apply" : "Back up history, then apply the safe pass"}
+                >
+                  <i class="fa-solid fa-hard-drive" style="margin-right: 4px;"></i> Back up &amp; apply
+                </button>
+              </div>
+              {#if modeBackfillDryRun}
+                <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px;">
+                  Dry run: <b style="color: var(--text);">{modeBackfillDryRun.fixed}</b> of {modeBackfillDryRun.processed} record(s) would change.
+                  {#if modeBackfillDryRun.remaining_ei > 0}
+                    <div style="margin-top: 2px;">{modeBackfillDryRun.remaining_ei} EI-eligible record(s) remain; the safe pass does not touch them.</div>
+                  {/if}
+                </div>
+              {:else}
+                <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px;">
+                  Run a dry run to see what would change. Nothing is written until you confirm after a backup.
+                </div>
+              {/if}
+              {#if modeBackfillBackupPath}
+                <div style="font-size: 10px; color: #4ade80; margin-top: 4px; word-break: break-all;">Backup ready: {modeBackfillBackupPath}</div>
+              {/if}
+              {#if modeBackfillBackupError}
+                <div style="font-size: 10px; color: #fca5a5; margin-top: 4px;">{modeBackfillBackupError}</div>
+              {/if}
+              {#if modeBackfillProgress && modeBackfillBusy !== ""}
+                <div style="margin-top: 6px;" role="status" aria-live="polite">
+                  <div style="display: flex; justify-content: space-between; gap: 10px; font-size: 10px; color: var(--text-muted);">
+                    <span>{modeBackfillProgress.phase === "ei" ? "Running EI" : "Checking local logs"}</span>
+                    <span>{modeBackfillProgress.processed}/{modeBackfillProgress.total}</span>
+                  </div>
+                  <div class="mode-backfill-track">
+                    <div
+                      class="mode-backfill-fill"
+                      style="width: {modeBackfillProgress.total > 0 ? Math.min(100, Math.round((modeBackfillProgress.processed / modeBackfillProgress.total) * 100)) : 0}%;"
+                    ></div>
+                  </div>
+                  {#if modeBackfillProgress.current_boss}
+                    <div style="font-size: 10px; color: var(--text-muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{modeBackfillProgress.current_boss}</div>
+                  {/if}
+                  {#if modeBackfillBusy === "apply"}
+                    <button type="button" class="cache-export-btn" style="margin-top: 6px; padding: 4px 10px; font-size: 10px;" onclick={cancelModeBackfill}>
+                      <i class="fa-solid fa-square-xmark" style="margin-right: 4px;"></i> Cancel backfill
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+
             <div style="display: flex; flex-direction: column; gap: 6px;">
               <div style="display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;">
                 <div>
@@ -9700,6 +9901,55 @@ async function testWebhook(wh: any) {
         <button type="button" class="confirm-btn danger" onclick={confirmPurgeHtmlCache}>
           <i class="fa-solid fa-trash-can" style="margin-right: 4px;"></i> Purge Cache
         </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if showModeBackfillConfirm}
+  <div
+    class="confirm-modal-overlay"
+    role="button"
+    tabindex="0"
+    aria-label="Close mode backfill confirmation"
+    onclick={(e) => { if (e.target === e.currentTarget) showModeBackfillConfirm = false; }}
+    onkeydown={(e) => { if (e.key === 'Escape') showModeBackfillConfirm = false; }}
+  >
+    <div class="confirm-modal-card" role="dialog" aria-modal="true" aria-label="Mode backfill confirmation" tabindex="-1">
+      <div class="confirm-modal-head">
+        <span class="confirm-modal-icon"><i class="fa-solid fa-shield-halved"></i></span>
+        <div>
+          <h3 class="confirm-modal-title">Back up history, then apply?</h3>
+          <p class="confirm-modal-sub">This will update {modeBackfillDryRun?.fixed ?? 0} record(s) from local log data.</p>
+        </div>
+      </div>
+      <div class="confirm-modal-body">
+        <p>The safe pass reads <code>.evtc</code> / <code>.zevtc</code> files and the CM/LCM/Quick Play eligibility rules. It does not call dps.report or Elite Insights. It fills missing flags and corrects provably wrong LCM values.</p>
+        {#if modeBackfillBackupPath}
+          <div class="mode-backfill-backup-ok">
+            <i class="fa-solid fa-circle-check"></i>
+            <span>Backup saved: <code>{modeBackfillBackupPath}</code></span>
+          </div>
+        {:else}
+          <div class="mode-backfill-backup-warn">
+            <i class="fa-solid fa-triangle-exclamation"></i>
+            <span>No backup yet. Take one before applying.</span>
+          </div>
+          <button type="button" class="confirm-btn" onclick={backupForModeBackfill}>
+            <i class="fa-solid fa-copy" style="margin-right: 4px;"></i> Back up DB now
+          </button>
+        {/if}
+        {#if modeBackfillBackupError}
+          <p style="color: #fca5a5; font-size: 11px; margin-top: 8px;">{modeBackfillBackupError}</p>
+        {/if}
+      </div>
+      <div class="confirm-modal-actions">
+        <button type="button" class="confirm-btn cancel" onclick={() => (showModeBackfillConfirm = false)}>Cancel</button>
+        {#if modeBackfillBackupPath && modeBackfillDryRun && modeBackfillDryRun.fixed > 0}
+          <button type="button" class="confirm-btn" onclick={startModeBackfillApply}>
+            <i class="fa-solid fa-check" style="margin-right: 4px;"></i> Apply {modeBackfillDryRun.fixed} change{modeBackfillDryRun.fixed === 1 ? "" : "s"}
+          </button>
+        {/if}
       </div>
     </div>
   </div>
