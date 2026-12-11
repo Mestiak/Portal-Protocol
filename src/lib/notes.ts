@@ -30,15 +30,6 @@ export function notesToEditorHtml(value: string | null | undefined): string {
     .join("");
 }
 
-export function normalizeNotesHtml(html: string): string {
-  const text = html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .trim();
-  return text ? html : "";
-}
-
 export function sanitizeNotesHtml(value: string | null | undefined): string {
   if (!value) return "";
   const html = looksLikeRichHtml(value) ? value : escapeHtml(value).replace(/\r?\n/g, "<br>");

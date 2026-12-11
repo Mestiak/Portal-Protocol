@@ -31,9 +31,11 @@
   let folderId = $state<string | null>(null);
   let compPlan = $state<SquadPlan | null>(null);
   let compParentId = $state<string | null>(null);
-  let compDirty = $state(false);
+  let planDirty = $state(false);
+  let notesDirty = $state(false);
+  let compDirty = $derived(planDirty || notesDirty);
   let notesHtml = $state("");
-  let notesBaseline = $state("");
+  let notesBaselineHtml = $state("");
   let notesModalPlan = $state<SquadPlan | null>(null);
   let folderDraft = $state<{ name: string; selection: string } | null>(null);
   let selectedSlotId = $state<string | null>(null);
@@ -96,9 +98,10 @@
   function openComp(plan: SquadPlan) {
     compPlan = JSON.parse(JSON.stringify(plan)) as SquadPlan;
     compParentId = folderId;
-    compDirty = false;
-    notesBaseline = compPlan.notes ?? "";
-    notesHtml = notesToEditorHtml(notesBaseline);
+    planDirty = false;
+    notesDirty = false;
+    notesBaselineHtml = notesToEditorHtml(compPlan.notes ?? "");
+    notesHtml = notesBaselineHtml;
     selectedSlotId = compPlan.subgroups[0]?.slots[0]?.id ?? null;
     error = "";
   }
@@ -106,8 +109,9 @@
   function newComp() {
     compPlan = newRoster("New Composition");
     compParentId = folderId;
-    compDirty = false;
-    notesBaseline = "";
+    planDirty = false;
+    notesDirty = false;
+    notesBaselineHtml = "<p></p>";
     notesHtml = "<p></p>";
     selectedSlotId = compPlan.subgroups[0]?.slots[0]?.id ?? null;
     error = "";
@@ -158,9 +162,10 @@
     compPlan = null;
     compParentId = null;
     selectedSlotId = null;
-    compDirty = false;
+    planDirty = false;
+    notesDirty = false;
     notesHtml = "";
-    notesBaseline = "";
+    notesBaselineHtml = "";
   }
 
   async function saveComp() {
@@ -172,16 +177,18 @@
     }
     const plan = { ...compPlan, name, updatedAt: Date.now(), notes: notesHtml };
     compPlan = plan;
-    compDirty = false;
-    notesBaseline = plan.notes ?? "";
     error = "";
     saving = true;
     try {
       await invoke("save_squad_plan", { plan, parentId: compParentId });
       await load();
+      notesBaselineHtml = notesHtml;
+      planDirty = false;
+      notesDirty = false;
     } catch (e) {
       error = String(e);
-      compDirty = true;
+      planDirty = true;
+      notesDirty = notesHtml !== notesBaselineHtml;
     } finally {
       saving = false;
     }
@@ -221,7 +228,7 @@
   function addSubgroup() {
     if (!compPlan || compPlan.subgroups.length >= 2) return;
     compPlan = { ...compPlan, subgroups: [...compPlan.subgroups, newSubgroup()] };
-    compDirty = true;
+    planDirty = true;
   }
 
   function updateSlot(groupId: string, slotId: string, patch: Partial<SquadSlot>) {
@@ -232,7 +239,7 @@
         g.id !== groupId ? g : { ...g, slots: g.slots.map((s) => (s.id === slotId ? { ...s, ...patch } : s)) },
       ),
     };
-    compDirty = true;
+    planDirty = true;
   }
 
   function toggleRole(slot: SquadSlot, role: SquadRole) {
@@ -356,8 +363,8 @@
       <div class="planner-comp-title-row">
         <button class="planner-btn" onclick={closeComp}><i class="fa-solid fa-arrow-left"></i> Back</button>
         <div class="planner-comp-fields">
-          <input class="planner-comp-name" value={compPlan.name} placeholder="Composition name" oninput={(e) => { if (compPlan) compPlan.name = e.currentTarget.value; compDirty = true; }} />
-          <input class="planner-comp-encounter" value={compPlan.encounterTag ?? ""} placeholder="Encounter / wing (optional)" oninput={(e) => { if (compPlan) compPlan.encounterTag = e.currentTarget.value || undefined; compDirty = true; }} />
+          <input class="planner-comp-name" value={compPlan.name} placeholder="Composition name" oninput={(e) => { if (compPlan) compPlan.name = e.currentTarget.value; planDirty = true; }} />
+          <input class="planner-comp-encounter" value={compPlan.encounterTag ?? ""} placeholder="Encounter / wing (optional)" oninput={(e) => { if (compPlan) compPlan.encounterTag = e.currentTarget.value || undefined; planDirty = true; }} />
         </div>
         <div class="planner-comp-actions">
           {#if compDirty}<span class="planner-unsaved">Unsaved</span>{/if}
@@ -471,8 +478,8 @@
           <NotesEditor
             initialHtml={notesToEditorHtml(compPlan.notes)}
             onUpdate={(html, empty) => {
+              notesDirty = !empty || html !== notesBaselineHtml;
               notesHtml = empty ? "" : html;
-              if (!empty) compDirty = true;
             }}
           />
         {/key}
