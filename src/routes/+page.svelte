@@ -8742,7 +8742,7 @@ async function testWebhook(wh: any) {
                   <div style="font-size: 13px; font-weight: 600; color: var(--text);">Complete Missing Mode Badges</div>
                   <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">CM / LCM / Quick Play</div>
                   <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-                    CM = normal mode, LCM = legendary normal mode, QP = Quick Play. Older logs can have a blank mode flag, so the badge may be missing. This fills those blanks from the log file and a boss list. It only writes when it can prove the mode; if it can't, it leaves the record alone. A large “would change” number often means blank flags, not wrong badges.
+                    CM = Challenge Mode, LCM = Legendary Challenge Mode, QP = Quick Play. Older logs can have a blank mode flag, so the badge may be missing. This fills those blanks from the log file and a boss list. It only writes when it can prove the mode; if it can't, it leaves the record alone. A large “would change” number often means blank flags, not wrong badges.
                   </div>
                   <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
                     {#if modeBackfillStatus === null}
