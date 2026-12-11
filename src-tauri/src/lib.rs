@@ -1352,53 +1352,44 @@ pub fn run() {
                 uploader::start_upload_loop(app_handle, rx, manual_rx).await;
             });
 
-            // One-time, non-blocking self-heal: safe local-only CM/LCM defaults for
-                        // pre-fix uploads. EI is opt-in and bounded; this path makes no
-                        // dps.report network calls.
-                        let repair_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                uploader::repair_history_cm_flags(repair_handle).await;
-            });
+            // Historical startup self-heals are disabled. They were one-off repairs for
+                        // older data; that data is already patched, and running them on launch
+                        // is no longer needed. The old every-launch incorrect-CM scan is not
+                        // restored.
+                        const STARTUP_SELF_HEALS_ENABLED: bool = false;
 
-            // One-time self-heal: fix pre-fix VL rank auto-awards (a Legendary CM kill
-            // was wrongly tagged with the plain "Conqueror" rank). No-op once converged.
-            let vl_repair_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                uploader::repair_history_vl_ranks(vl_repair_handle).await;
-            });
+                        if STARTUP_SELF_HEALS_ENABLED {
+                            // Safe local-only CM/LCM defaults. EI is opt-in and bounded; this
+                            // path makes no dps.report network calls.
+                            let repair_handle = app.handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                uploader::repair_history_cm_flags(repair_handle).await;
+                            });
 
-            // One-time self-heal: fetch group DPS for pre-existing Kitty Golem logs
-            // so the DMG badge is populated without re-uploading them. No-op once done.
-            let dps_repair_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                uploader::repair_history_group_dps(dps_repair_handle).await;
-            });
+                            // Repair pre-fix VL rank auto-awards.
+                            let vl_repair_handle = app.handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                uploader::repair_history_vl_ranks(vl_repair_handle).await;
+                            });
 
-            // One-time self-heal: re-classify pre-fix story logs stored under the
-            // "Encounter <mapid>" fallback so they land in Personal Story. No-op once converged.
-            let story_repair_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                uploader::repair_history_story_classification(story_repair_handle).await;
-            });
+                            // Fetch group DPS for pre-existing Kitty Golem logs.
+                            let dps_repair_handle = app.handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                uploader::repair_history_group_dps(dps_repair_handle).await;
+                            });
 
-            // Disabled: repair_history_incorrect_cm_flags was scanning every log on launch.
-            // The repair was intended only for Quick Play Strikes/Fractals that reported Normal
-            // mode, but it also processed all CM/LCM and convergence logs unnecessarily, causing
-            // the self-heal banner to fire every launch and producing incorrect mode badges.
-            // CM/LCM flags are already correctly set by repair_history_cm_flags and other
-            // dedicated passes; Quick Play detection happens on upload.
+                            // Re-classify pre-fix story logs under the "Encounter <mapid>" fallback.
+                            let story_repair_handle = app.handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                uploader::repair_history_story_classification(story_repair_handle).await;
+                            });
 
-            // One-time self-heal: re-derive Cerus Empowered-stack counts + the Petrified
-            // rank with the corrected parser (pulls above 50% must NOT earn Petrified).
-            // Strips any wrongly-awarded Petrified and re-adds only genuine <=50% reaches.
-            // No-op once converged.
-            let cerus_repair_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                uploader::repair_history_cerus_empowered_stacks(cerus_repair_handle).await;
-            });
-
-            // One-time self-heal: re-check any record parked in "Processing" at launch so a
-            // stuck-forever log gets a fresh deferred EI re-check (closes the stuck-Processing gap).
+                            // Re-derive Cerus empowered-stack counts and the Petrified rank.
+                            let cerus_repair_handle = app.handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                uploader::repair_history_cerus_empowered_stacks(cerus_repair_handle).await;
+                            });
+                        }
 
             // Initialize watcher
             let mut watcher = LogWatcher::new();
