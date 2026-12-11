@@ -220,7 +220,7 @@
     },
   ];
 
-  // Structure of Strikes (IBS, EoD, SotO, Visions of Eternity)
+  // Structure of Strikes (IBS, EoD, SotO, Visions of Eternity, Wintersday)
   const STRIKES_DATA = [
     {
       category: "Icebrood Saga (IBS)",
@@ -322,6 +322,21 @@
             "vloxx",
             "visions_of_eternity_vloxx",
             "visions_of_eternity_nexus",
+          ],
+        },
+      ],
+    },
+    {
+      category: "Wintersday",
+      missions: [
+        {
+          id: "secret_lair_of_the_snowmen",
+          label: "Secret Lair of the Snowmen",
+          keys: [
+            "secret_lair_of_the_snowmen",
+            "secret_lair",
+            "freezie",
+            "snowmen",
           ],
         },
       ],

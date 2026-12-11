@@ -625,6 +625,30 @@
   type PatchNoteVersion = { version: string; date: string; image?: string; notes: PatchNoteCategory[] };
   const PATCH_NOTES_DATA: PatchNoteVersion[] = [
     {
+      version: "0.8.9",
+      date: "December 2026",
+      notes: [
+        {
+          category: "✨ New Encounter",
+          items: [
+            { title: "Freezie — Secret Lair of the Snowmen", desc: "The Wintersday strike now has a personalized Freezie photo/icon, a Wintersday category, the Secret Lair of the Snowmen header, and the boss name Freezie." }
+          ]
+        },
+        {
+          category: "🐞 Bug Fixes",
+          items: [
+            { title: "Old Lion's Court CM Logs", desc: "CM logs for Old Lion's Court were being shown as Normal Mode. The parser now recognizes all three color variants in both modes, so those logs show the correct mode and CM badges." }
+          ]
+        },
+        {
+          category: "💬 Feedback & Requests",
+          items: [
+            { title: "Get in Touch", desc: "Something look wrong, or is there a mechanic you'd like added? DM me on Discord — Mestiak. Bug reports and requests are both welcome." }
+          ]
+        }
+      ]
+    },
+    {
       version: "0.8.3",
       date: "November 2026",
       notes: [
@@ -1819,7 +1843,7 @@
     "aetherbladehideout","bandittrio","boneskinner","brokenking","cairntheindomitable",
     "cardinaladina","cardinalsabir","conjuredamalgamate","cosmicobservatory","decima",
     "deimos","dhuum","dragonvoid","eaterofsouls","eyeoffate","eyes","eyesoffate",
-    "fraenirofjormag","gorseval","gorsevalthemultifarious","greer","harvesttemple",
+    "fraenirofjormag","freezie","gorseval","gorsevalthemultifarious","greer","harvesttemple",
     "icebroodconstruct","kainengoverlook","keepconstruct","kela","largostwins",
     "maitrin","matthiasgabrel","mcleodthesilent","ministerli","mursaatoverseer",
     "oldlionscourt","prototypevermilion","qadim","qadimthepeerless","riverofsouls",
@@ -1883,6 +1907,10 @@
     "cosmicobservatory": "Secrets of the Obscure Strikes",
     "cerus": "Secrets of the Obscure Strikes",
     "templeoffebe": "Secrets of the Obscure Strikes",
+
+    // Wintersday
+    "freezie": "Wintersday",
+    "secretlairofthesnowmen": "Wintersday",
 
     // Janthir Wilds Strikes
     "kela": "Guardian's Glade",
@@ -2111,6 +2139,9 @@
     kelaseneschalofwaves: { expansion: "Visions of Eternity", strike: "Guardian's Glade", boss: "Kela, Seneschal of Waves" },
     // Visions of Eternity: Nexus of Eternity (new strike encounter)
     vloxx: { expansion: "Visions of Eternity", strike: "Nexus of Eternity", boss: "Vloxx" },
+    // Wintersday: Secret Lair of the Snowmen (seasonal strike)
+    freezie: { expansion: "Wintersday", strike: "Secret Lair of the Snowmen", boss: "Freezie" },
+    secretlairofthesnowmen: { expansion: "Wintersday", strike: "Secret Lair of the Snowmen", boss: "Freezie" },
     // Special Forces Training Area (golem / training dummies)
     standardkittygolem: { expansion: "Special Forces Training Area", strike: "Kitty Golem", boss: "Standard Kitty Golem" },
     kittygolem:        { expansion: "Special Forces Training Area", strike: "Kitty Golem", boss: "Kitty Golem" },
@@ -2529,6 +2560,7 @@
   const BOSS_ICON_ALIASES: Record<string, string> = {
     // Strikes / raids where arcDPS uses a long or alternate name
     kelaseneschalofwaves: "kela",
+    secretlairofthesnowmen: "freezie",
     vloxx: "nexusofeternity",
     cerus: "templeoffebe",
     greerthebightbringer: "greer",
