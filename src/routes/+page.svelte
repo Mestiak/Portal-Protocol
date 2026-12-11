@@ -3315,8 +3315,9 @@
   let subFolderId = $state<string | null>(null);
 
   // ─── Squad Planner ──────────────────────────────────────────────────────
-  // Planner tab is enabled. This flag gates both nav entries and the view.
-  const SHOW_SQUAD_PLANNER = true;
+  // This flag gates both nav entries and the view. The tab is implemented but
+  // hidden until it is reviewed and released; set it to true to show it again.
+  const SHOW_SQUAD_PLANNER = false;
 
   // Full history (all logs, unfiltered) loaded once when the app opens. Filtering
   // + pagination happen client-side via `filteredHistory` / `pagedHistory` so the

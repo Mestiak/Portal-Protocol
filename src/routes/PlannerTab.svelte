@@ -1,10 +1,12 @@
 <!-- Squad Planner — SQLite-backed roster planning with roles and notes. -->
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount } from "svelte";
   import { fly } from "svelte/transition";
   import { invoke } from "@tauri-apps/api/core";
   import { PROFESSIONS, PROFESSION_GROUPS } from "../lib/professionData";
   import { ENCOUNTERS, WING_BANNER_ITEMS, BOSS_BANNER_ITEMS, wingBannerKeyForLabel, bannerImageUrl } from "../lib/encounterData";
+  import { notesToEditorHtml, notesToPlainText, notesPreview, sanitizeNotesHtml } from "../lib/notes";
+  import NotesEditor from "./NotesEditor.svelte";
   import {
     type SquadPlan,
     type SquadSlot,
@@ -27,14 +29,17 @@
 
   let plans = $state<SquadPlan[]>([]);
   let folderId = $state<string | null>(null);
-  let notesDraft = $state<{ plan: SquadPlan; parentId: string | null } | null>(null);
+  let compPlan = $state<SquadPlan | null>(null);
+  let compParentId = $state<string | null>(null);
+  let compDirty = $state(false);
+  let notesHtml = $state("");
+  let notesBaseline = $state("");
+  let notesModalPlan = $state<SquadPlan | null>(null);
   let folderDraft = $state<{ name: string; selection: string } | null>(null);
-  let draft = $state<SquadPlan | null>(null);
-  let draftParentId = $state<string | null>(null);
   let selectedSlotId = $state<string | null>(null);
   let saving = $state(false);
   let error = $state("");
-  let nameInput: HTMLInputElement | null = $state(null);
+  let notesCopied = $state(false);
   let saveChain = Promise.resolve();
 
   function findPlan(list: SquadPlan[], id: string): SquadPlan | null {
@@ -48,12 +53,11 @@
 
   let folder = $derived(folderId ? findPlan(plans, folderId) : null);
   let current = $derived(folder ? (folder.children ?? []) : plans);
-  let effectiveWing = $derived(draft?.encounterTag ? resolveWingLabel(draft.encounterTag) : undefined);
+  let effectiveWing = $derived(compPlan?.encounterTag ? resolveWingLabel(compPlan.encounterTag) : undefined);
   let roles = $derived(visibleRoles(effectiveWing));
-  let warnings = $derived(draft ? planWarnings(draft) : []);
   let selectedSlot = $derived.by(() => {
-    if (!draft || !selectedSlotId) return null;
-    for (const group of draft.subgroups) {
+    if (!compPlan || !selectedSlotId) return null;
+    for (const group of compPlan.subgroups) {
       const slot = group.slots.find((s) => s.id === selectedSlotId);
       if (slot) return slot;
     }
@@ -89,13 +93,24 @@
     }
   }
 
-  async function newDraft(plan: SquadPlan, parentId: string | null) {
-    draft = plan;
-    draftParentId = parentId;
-    selectedSlotId = plan.subgroups[0]?.slots[0]?.id ?? null;
+  function openComp(plan: SquadPlan) {
+    compPlan = JSON.parse(JSON.stringify(plan)) as SquadPlan;
+    compParentId = folderId;
+    compDirty = false;
+    notesBaseline = compPlan.notes ?? "";
+    notesHtml = notesToEditorHtml(notesBaseline);
+    selectedSlotId = compPlan.subgroups[0]?.slots[0]?.id ?? null;
     error = "";
-    await tick();
-    nameInput?.focus();
+  }
+
+  function newComp() {
+    compPlan = newRoster("New Composition");
+    compParentId = folderId;
+    compDirty = false;
+    notesBaseline = "";
+    notesHtml = "<p></p>";
+    selectedSlotId = compPlan.subgroups[0]?.slots[0]?.id ?? null;
+    error = "";
   }
 
   function createFolder() {
@@ -127,32 +142,49 @@
   }
 
   function createRoster() {
-    void newDraft(newRoster("New Composition"), folderId);
+    newComp();
   }
 
   function openPlan(plan: SquadPlan) {
     if (isFolderPlan(plan)) {
       folderId = plan.id;
     } else {
-      void newDraft(JSON.parse(JSON.stringify(plan)) as SquadPlan, folderId);
+      openComp(plan);
     }
   }
 
-  function closeDraft() {
-    draft = null;
-    draftParentId = null;
+  function closeComp() {
+    if (compDirty && !window.confirm("Discard unsaved changes?")) return;
+    compPlan = null;
+    compParentId = null;
     selectedSlotId = null;
+    compDirty = false;
+    notesHtml = "";
+    notesBaseline = "";
   }
 
-  async function saveDraft() {
-    if (!draft || !draft.name.trim()) {
+  async function saveComp() {
+    if (!compPlan) return;
+    const name = compPlan.name.trim();
+    if (!name) {
       error = "Give the composition a name first.";
       return;
     }
-    const plan = { ...draft, name: draft.name.trim(), updatedAt: Date.now() };
-    const parent = draftParentId;
-    closeDraft();
-    enqueue(() => commit(plan, parent));
+    const plan = { ...compPlan, name, updatedAt: Date.now(), notes: notesHtml };
+    compPlan = plan;
+    compDirty = false;
+    notesBaseline = plan.notes ?? "";
+    error = "";
+    saving = true;
+    try {
+      await invoke("save_squad_plan", { plan, parentId: compParentId });
+      await load();
+    } catch (e) {
+      error = String(e);
+      compDirty = true;
+    } finally {
+      saving = false;
+    }
   }
 
   function removePlan(plan: SquadPlan) {
@@ -169,39 +201,45 @@
     });
   }
 
-  function openNotes(plan: SquadPlan, parentId: string | null) {
-    notesDraft = { plan: JSON.parse(JSON.stringify(plan)) as SquadPlan, parentId };
+  function openNotes(plan: SquadPlan) {
+    notesModalPlan = JSON.parse(JSON.stringify(plan)) as SquadPlan;
+    notesCopied = false;
     error = "";
   }
 
-  function saveNotes() {
-    if (!notesDraft) return;
-    const plan = { ...notesDraft.plan, updatedAt: Date.now() };
-    const parent = notesDraft.parentId;
-    notesDraft = null;
-    enqueue(() => commit(plan, parent));
+  async function copyNotes() {
+    if (!notesModalPlan) return;
+    try {
+      await navigator.clipboard.writeText(notesToPlainText(notesModalPlan.notes) || "No notes yet.");
+      notesCopied = true;
+      window.setTimeout(() => (notesCopied = false), 1600);
+    } catch {
+      notesCopied = false;
+    }
   }
 
   function addSubgroup() {
-    if (!draft || draft.subgroups.length >= 2) return;
-    draft = { ...draft, subgroups: [...draft.subgroups, newSubgroup()] };
+    if (!compPlan || compPlan.subgroups.length >= 2) return;
+    compPlan = { ...compPlan, subgroups: [...compPlan.subgroups, newSubgroup()] };
+    compDirty = true;
   }
 
   function updateSlot(groupId: string, slotId: string, patch: Partial<SquadSlot>) {
-    if (!draft) return;
-    draft = {
-      ...draft,
-      subgroups: draft.subgroups.map((g) =>
+    if (!compPlan) return;
+    compPlan = {
+      ...compPlan,
+      subgroups: compPlan.subgroups.map((g) =>
         g.id !== groupId ? g : { ...g, slots: g.slots.map((s) => (s.id === slotId ? { ...s, ...patch } : s)) },
       ),
     };
+    compDirty = true;
   }
 
   function toggleRole(slot: SquadSlot, role: SquadRole) {
     const roles = slot.roles.includes(role)
       ? slot.roles.filter((r) => r !== role)
       : [...slot.roles, role];
-    for (const group of draft?.subgroups ?? []) {
+    for (const group of compPlan?.subgroups ?? []) {
       if (group.slots.some((s) => s.id === slot.id)) {
         updateSlot(group.id, slot.id, { roles });
         break;
@@ -225,10 +263,7 @@
     return "";
   }
 
-  function coverageOn(label: string) {
-    return !warnings.some((w) => w.includes(label));
-  }
-</script>
+  </script>
 
 <div class="planner-shell" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }}>
   <header class="planner-header">
@@ -278,7 +313,7 @@
               <span class="planner-tag">{plan.encounterTag}</span>
             {/if}
             {#if plan.notes}
-              <span class="planner-note-preview">{plan.notes}</span>
+              <span class="planner-note-preview">{notesPreview(plan.notes)}</span>
             {/if}
             {#if !isFolderPlan(plan) && plan.subgroups.length}
               <div class="planner-squad-preview">
@@ -304,8 +339,8 @@
             </span>
           </button>
           <div class="planner-card-actions">
-            <button class="planner-icon-btn" aria-label="Edit {plan.name}" onclick={() => void newDraft(JSON.parse(JSON.stringify(plan)) as SquadPlan, folderId)}><i class="fa-solid fa-pen"></i></button>
-            <button class="planner-icon-btn" aria-label="Notes for {plan.name}" onclick={() => openNotes(plan, folderId)}><i class="fa-solid fa-note-sticky"></i></button>
+            <button class="planner-icon-btn" aria-label="Edit {plan.name}" onclick={() => openPlan(plan)}><i class="fa-solid fa-pen"></i></button>
+            <button class="planner-icon-btn" aria-label="Notes for {plan.name}" onclick={() => openNotes(plan)}><i class="fa-solid fa-note-sticky"></i></button>
             <button class="planner-icon-btn" aria-label="Duplicate {plan.name}" onclick={() => duplicatePlan(plan)}><i class="fa-solid fa-copy"></i></button>
             <button class="planner-icon-btn planner-danger" aria-label="Delete {plan.name}" onclick={() => removePlan(plan)}><i class="fa-solid fa-trash"></i></button>
           </div>
@@ -315,45 +350,44 @@
   {/if}
 </div>
 
-{#if draft}
-  <button class="planner-backdrop" aria-label="Close editor" onclick={closeDraft}></button>
-  <div class="planner-modal" role="dialog" aria-modal="true" aria-labelledby="planner-editor-title" tabindex="-1"
-       onkeydown={(e) => { if (e.key === "Escape") closeDraft(); }}>
-    <header class="planner-modal-head">
-      <div>
-        <h3 id="planner-editor-title">{draft.kind === "folder" ? "Edit folder" : "Composition"}</h3>
-        <p>{draft.kind === "folder" ? "Organize your saved compositions." : "Assign players, roles and notes."}</p>
+{#if compPlan}
+  <div class="planner-comp-view">
+    <header class="planner-comp-header">
+      <div class="planner-comp-title-row">
+        <button class="planner-btn" onclick={closeComp}><i class="fa-solid fa-arrow-left"></i> Back</button>
+        <div class="planner-comp-fields">
+          <input class="planner-comp-name" value={compPlan.name} placeholder="Composition name" oninput={(e) => { if (compPlan) compPlan.name = e.currentTarget.value; compDirty = true; }} />
+          <input class="planner-comp-encounter" value={compPlan.encounterTag ?? ""} placeholder="Encounter / wing (optional)" oninput={(e) => { if (compPlan) compPlan.encounterTag = e.currentTarget.value || undefined; compDirty = true; }} />
+        </div>
+        <div class="planner-comp-actions">
+          {#if compDirty}<span class="planner-unsaved">Unsaved</span>{/if}
+          <button class="planner-btn planner-primary" onclick={() => void saveComp()} disabled={saving}>
+            {saving ? "Saving…" : "Save composition"}
+          </button>
+        </div>
       </div>
-      <button class="planner-icon-btn" aria-label="Close" onclick={closeDraft}><i class="fa-solid fa-xmark"></i></button>
+      <div class="planner-comp-meta">
+        <span>{compPlan.subgroups.length} subgroup{compPlan.subgroups.length === 1 ? "" : "s"}</span>
+        <span>·</span>
+        <span>{compPlan.subgroups.reduce((n, g) => n + g.slots.length, 0)} slots</span>
+        {#if compPlan.encounterTag}<span class="planner-tag">{compPlan.encounterTag}</span>{/if}
+      </div>
     </header>
 
-    <div class="planner-modal-body">
-      <div class="planner-fields">
-        <label class="planner-field">
-          <span>Name</span>
-          <input bind:this={nameInput} bind:value={draft.name} placeholder="e.g. Wing 4 Speed Clear" />
-        </label>
-        <label class="planner-field">
-          <span>Encounter / wing</span>
-          <input bind:value={draft.encounterTag} placeholder="e.g. RAID WING 4" />
-        </label>
-      </div>
-
-      <button class="planner-notes-btn" onclick={() => openNotes(draft!, draftParentId)}>
-        <i class="fa-solid fa-note-sticky"></i>
-        {draft.notes ? "Edit notes" : "Add notes"}
-      </button>
-
-      {#if draft.kind !== "folder"}
-        <div class="planner-coverage-strip">
-          <span class:ok={coverageOn("Quickness")}>Quickness</span>
-          <span class:ok={coverageOn("Alacrity")}>Alacrity</span>
-          <span class:ok={coverageOn("healer")}>Healer</span>
-          <span class:ok={coverageOn("portal")}>Portal</span>
+    <div class="planner-comp-body">
+      <section class="planner-comp-roster">
+        <div class="planner-comp-section-head">
+          <h3>Roster</h3>
+          <div class="planner-coverage-strip">
+            <span class:ok={coverageFor(compPlan, "Quickness")}>Quickness</span>
+            <span class:ok={coverageFor(compPlan, "Alacrity")}>Alacrity</span>
+            <span class:ok={coverageFor(compPlan, "healer")}>Healer</span>
+            <span class:ok={coverageFor(compPlan, "portal")}>Portal</span>
+          </div>
         </div>
 
         <div class="planner-subgroups">
-          {#each draft.subgroups as group, gi (group.id)}
+          {#each compPlan.subgroups as group, gi (group.id)}
             <section class="planner-subgroup">
               <header>Subgroup {gi + 1}</header>
               <div class="planner-slots">
@@ -384,7 +418,7 @@
           {/each}
         </div>
 
-        {#if draft.subgroups.length < 2}
+        {#if compPlan.subgroups.length < 2}
           <button class="planner-add-subgroup" onclick={addSubgroup}><i class="fa-solid fa-plus"></i> Add subgroup 2</button>
         {/if}
 
@@ -393,7 +427,7 @@
             <div class="planner-fields">
               <label class="planner-field">
                 <span>Profession</span>
-                <select value={selectedSlot.professionId ?? ""} onchange={(e) => updateSlot(findGroupId(draft, selectedSlot.id), selectedSlot.id, { professionId: Number(e.currentTarget.value) || undefined, eliteSpecId: undefined })}>
+                <select value={selectedSlot.professionId ?? ""} onchange={(e) => updateSlot(findGroupId(compPlan, selectedSlot.id), selectedSlot.id, { professionId: Number(e.currentTarget.value) || undefined, eliteSpecId: undefined })}>
                   <option value="">Empty</option>
                   {#each Object.entries(PROFESSIONS) as [id, info]}
                     <option value={id}>{info.name}</option>
@@ -402,7 +436,7 @@
               </label>
               <label class="planner-field">
                 <span>Elite specialization</span>
-                <select value={selectedSlot.eliteSpecId ?? ""} onchange={(e) => updateSlot(findGroupId(draft, selectedSlot.id), selectedSlot.id, { eliteSpecId: Number(e.currentTarget.value) || undefined })}>
+                <select value={selectedSlot.eliteSpecId ?? ""} onchange={(e) => updateSlot(findGroupId(compPlan, selectedSlot.id), selectedSlot.id, { eliteSpecId: Number(e.currentTarget.value) || undefined })}>
                   <option value="">Core</option>
                   {#each specOptions(selectedSlot.professionId) as spec}
                     <option value={spec.id}>{spec.name}</option>
@@ -411,7 +445,7 @@
               </label>
               <label class="planner-field">
                 <span>Player</span>
-                <input value={selectedSlot.playerName ?? ""} placeholder="Account or name" oninput={(e) => updateSlot(findGroupId(draft, selectedSlot.id), selectedSlot.id, { playerName: e.currentTarget.value })} />
+                <input value={selectedSlot.playerName ?? ""} placeholder="Account or name" oninput={(e) => updateSlot(findGroupId(compPlan, selectedSlot.id), selectedSlot.id, { playerName: e.currentTarget.value })} />
               </label>
             </div>
             <div class="planner-role-palette">
@@ -426,15 +460,24 @@
             </div>
           </div>
         {/if}
-      {/if}
-    </div>
+      </section>
 
-    <footer class="planner-modal-foot">
-      <button class="planner-btn" onclick={closeDraft}>Cancel</button>
-      <button class="planner-btn planner-primary" onclick={() => void saveDraft()} disabled={saving}>
-        {saving ? "Saving…" : "Save composition"}
-      </button>
-    </footer>
+      <aside class="planner-comp-notes">
+        <div class="planner-comp-section-head">
+          <h3>Notes</h3>
+          <span class="planner-comp-notes-hint">Headings, lists, checklists, links</span>
+        </div>
+        {#key compPlan.id}
+          <NotesEditor
+            initialHtml={notesToEditorHtml(compPlan.notes)}
+            onUpdate={(html, empty) => {
+              notesHtml = empty ? "" : html;
+              if (!empty) compDirty = true;
+            }}
+          />
+        {/key}
+      </aside>
+    </div>
   </div>
 {/if}
 
@@ -482,23 +525,27 @@
   </div>
 {/if}
 
-{#if notesDraft}
-  <button class="planner-backdrop" aria-label="Close notepad" onclick={() => (notesDraft = null)}></button>
-  <div class="planner-modal planner-small" role="dialog" aria-modal="true" aria-labelledby="planner-notes-title" tabindex="-1"
-       onkeydown={(e) => { if (e.key === "Escape") notesDraft = null; }}>
+{#if notesModalPlan}
+  <button class="planner-backdrop" aria-label="Close notes" onclick={() => (notesModalPlan = null)}></button>
+  <div class="planner-modal planner-notes-modal" role="dialog" aria-modal="true" aria-labelledby="planner-notes-title" tabindex="-1"
+       onkeydown={(e) => { if (e.key === "Escape") notesModalPlan = null; }}>
     <header class="planner-modal-head">
       <div>
-        <h3 id="planner-notes-title">Notes — {notesDraft.plan.name}</h3>
-        <p>Strategy, substitutions, reminders.</p>
+        <h3 id="planner-notes-title">Notes — {notesModalPlan.name}</h3>
+        <p>Read-only. Open the composition to edit.</p>
       </div>
-      <button class="planner-icon-btn" aria-label="Close" onclick={() => (notesDraft = null)}><i class="fa-solid fa-xmark"></i></button>
+      <button class="planner-icon-btn" aria-label="Close" onclick={() => (notesModalPlan = null)}><i class="fa-solid fa-xmark"></i></button>
     </header>
     <div class="planner-modal-body">
-      <textarea class="planner-notepad" bind:value={notesDraft.plan.notes} rows="10" placeholder="Write your notes here…"></textarea>
+      {#if notesModalPlan.notes?.trim()}
+        <div class="planner-notes-content">{@html sanitizeNotesHtml(notesModalPlan.notes)}</div>
+      {:else}
+        <p class="planner-empty">No notes yet.</p>
+      {/if}
     </div>
     <footer class="planner-modal-foot">
-      <button class="planner-btn" onclick={() => (notesDraft = null)}>Cancel</button>
-      <button class="planner-btn planner-primary" onclick={saveNotes}>Save notes</button>
+      <button class="planner-btn" onclick={() => (notesModalPlan = null)}>Close</button>
+      <button class="planner-btn" onclick={copyNotes}><i class="fa-solid fa-copy"></i>{notesCopied ? "Copied" : "Copy notes"}</button>
     </footer>
   </div>
 {/if}
@@ -593,27 +640,8 @@
   .planner-banner { height: 74px; background-size: cover; background-position: center; border-bottom: 1px solid var(--border); }
   .planner-banner-preview { height: 100px; border: 1px solid var(--border); border-radius: var(--radius); background-size: cover; background-position: center; display: grid; place-items: center; color: var(--text-muted); font-size: 10px; }
   .planner-small { width: min(520px, calc(100vw - 40px)); }
-  .planner-notes-btn { align-self: flex-start; background: #ffffff0d; border: 1px solid var(--border); border-radius: var(--radius); color: var(--text); padding: 7px 10px; font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
-  .planner-notes-btn:hover { border-color: var(--accent); }
   .planner-add-subgroup { align-self: flex-start; background: transparent; border: 1px dashed var(--border); border-radius: var(--radius); color: var(--text-muted); padding: 6px 10px; font-size: 10px; cursor: pointer; }
   .planner-add-subgroup:hover { color: var(--accent); border-color: var(--accent); }
-  .planner-notepad {
-    width: 100%;
-    box-sizing: border-box;
-    min-height: 150px;
-    max-height: 60vh;
-    resize: vertical;
-    overflow-y: auto;
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text);
-    padding: 10px;
-    font-family: inherit;
-    font-size: 12px;
-    line-height: 1.5;
-  }
-  .planner-notepad:focus { outline: none; border-color: var(--accent); }
   .planner-slot i { font-size: 14px; color: var(--text-muted); }
   .planner-slot-name { font-size: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
   .planner-slot-roles { font-size: 8px; color: var(--accent); font-weight: 800; }
@@ -624,6 +652,97 @@
   .planner-role:hover { color: var(--text); }
   .planner-role.active { background: color-mix(in srgb, var(--accent) 25%, transparent); border-color: var(--accent); color: var(--text); font-weight: 800; transform: scale(1.04); }
   .planner-modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
+
+  .planner-notes-modal { height: min(720px, calc(100vh - 60px)); overflow: hidden; display: flex; flex-direction: column; }
+  .planner-notes-modal .planner-modal-body { flex: 1; min-height: 0; overflow: auto; justify-content: flex-start; }
+  .planner-notes-content {
+    max-width: 820px; margin: 0 auto; color: var(--text); font-size: 13px; line-height: 1.6;
+    overflow-wrap: anywhere;
+  }
+  :global(.planner-notes-content > :first-child) { margin-top: 0; }
+  :global(.planner-notes-content > :last-child) { margin-bottom: 0; }
+  :global(.planner-notes-content h1),
+  :global(.planner-notes-content h2),
+  :global(.planner-notes-content h3),
+  :global(.planner-notes-content h4) {
+    margin: 18px 0 8px; font-size: 15px; font-weight: 800; line-height: 1.3; color: var(--text);
+  }
+  :global(.planner-notes-content p) { margin: 0 0 10px; }
+  :global(.planner-notes-content ul),
+  :global(.planner-notes-content ol) { margin: 0 0 10px; padding-left: 22px; }
+  :global(.planner-notes-content li) { margin: 4px 0; }
+  :global(.planner-notes-content a) { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+  :global(.planner-notes-content code) {
+    background: #ffffff10; border: 1px solid var(--border); border-radius: 4px; padding: 1px 4px; font-size: 11px;
+  }
+  :global(.planner-notes-content pre) {
+    background: #ffffff08; border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px 12px; overflow-x: auto;
+  }
+  :global(.planner-notes-content pre code) { background: none; border: none; padding: 0; }
+  :global(.planner-notes-content blockquote) {
+    margin: 0 0 10px; padding: 8px 12px; border-left: 3px solid var(--accent);
+    color: var(--text-muted);
+  }
+  :global(.planner-notes-content hr) { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+  :global(.planner-notes-content img) { max-width: 100%; height: auto; border-radius: var(--radius); }
+  :global(.planner-notes-content .task-list) { list-style: none; padding-left: 4px; }
+  :global(.planner-notes-content .task-list > li) { display: flex; align-items: flex-start; gap: 6px; margin: 4px 0; }
+  :global(.planner-notes-content .task-list li[data-checked="true"] > div > ul),
+  :global(.planner-notes-content .task-list li[data-checked="false"] > div > ul) { padding-left: 0; }
+  :global(.planner-notes-content .task-list > li > div:first-child) { width: 14px; flex: none; margin-top: 3px; font-size: 11px; }
+  :global(.planner-notes-content .task-list > li[data-checked="true"] > div:first-child::before) { content: "☐"; }
+  :global(.planner-notes-content .task-list > li[data-checked="false"] > div:first-child::before) { content: "☐"; opacity: .45; }
+
+  .planner-comp-view {
+    position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column; background: var(--bg);
+  }
+  .planner-comp-header {
+    padding: 14px 18px; border-bottom: 1px solid var(--border); background: var(--bg-card);
+    display: flex; flex-direction: column; gap: 8px; flex: none;
+  }
+  .planner-comp-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .planner-comp-fields { display: flex; gap: 8px; flex: 1; min-width: 0; flex-wrap: wrap; }
+  .planner-comp-name {
+    flex: 1 1 220px; min-width: 0; background: var(--bg-panel); border: 1px solid var(--border);
+    border-radius: 7px; color: var(--text); padding: 8px 10px; font-size: 14px; font-weight: 800; font-family: inherit;
+  }
+  .planner-comp-encounter {
+    flex: 0 1 260px; min-width: 180px; background: var(--bg-panel); border: 1px solid var(--border);
+    border-radius: 7px; color: var(--text-muted); padding: 8px 10px; font-size: 11px; font-family: inherit;
+  }
+  .planner-comp-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+  .planner-unsaved { font-size: 9px; color: var(--text-muted); font-weight: 800; text-transform: uppercase; letter-spacing: .07em; }
+  .planner-comp-meta { display: flex; gap: 8px; align-items: center; font-size: 10px; color: var(--text-muted); }
+  .planner-tag {
+    color: var(--text); background: #ffffff0d; border: 1px solid var(--border);
+    border-radius: 5px; padding: 2px 7px; font-weight: 800;
+  }
+  .planner-comp-body {
+    flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 14px; padding: 14px 18px 18px; overflow: hidden;
+  }
+  .planner-comp-roster {
+    min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 12px;
+    padding-right: 4px;
+  }
+  .planner-comp-notes {
+    min-height: 0; overflow: auto; background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: var(--radius); display: flex; flex-direction: column; padding: 12px 14px 14px;
+  }
+  .planner-comp-section-head {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex: none;
+  }
+  .planner-comp-section-head h3 { margin: 0 0 8px; font-size: 12px; font-weight: 800; color: var(--text); }
+  .planner-comp-notes-hint { font-size: 9px; color: var(--text-muted); }
+
+  @media (max-width: 900px) {
+    .planner-comp-body { grid-template-columns: 1fr; overflow: auto; }
+    .planner-comp-roster { overflow: visible; }
+    .planner-comp-notes { overflow: visible; }
+    .planner-comp-header { padding: 12px; }
+    .planner-comp-body { padding: 12px; }
+  }
 
   @keyframes planner-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
   @keyframes planner-modal-in { from { opacity: 0; transform: translate(-50%, calc(-50% + 8px)) scale(.98); } to { opacity: 1; transform: translate(-50%, -50%) scale(1); } }
