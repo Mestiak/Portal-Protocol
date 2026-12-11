@@ -1352,10 +1352,10 @@ pub fn run() {
                 uploader::start_upload_loop(app_handle, rx, manual_rx).await;
             });
 
-            // One-time, non-blocking self-heal: re-derive CM/LCM flags in history.json
-            // for pre-fix uploads that baked wrong values (e.g. dps.report names Temple
-            // of Febe "Cerus"). Uses dps.report as source of truth; no-op once converged.
-            let repair_handle = app.handle().clone();
+            // One-time, non-blocking self-heal: safe local-only CM/LCM defaults for
+                        // pre-fix uploads. EI is opt-in and bounded; this path makes no
+                        // dps.report network calls.
+                        let repair_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 uploader::repair_history_cm_flags(repair_handle).await;
             });
@@ -1521,7 +1521,10 @@ pub fn run() {
             get_history_page,
             clear_history,
             crate::uploader::backfill_dps_history,
-            crate::uploader::pause_backfill,
+                        crate::uploader::backfill_mode_history,
+                        crate::uploader::cancel_mode_backfill,
+                        crate::uploader::get_mode_backfill_status,
+                        crate::uploader::pause_backfill,
             crate::uploader::resume_backfill,
             crate::uploader::cancel_backfill,
             crate::uploader::get_backfill_status,

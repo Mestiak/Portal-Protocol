@@ -1269,9 +1269,18 @@ pub struct UploadRecord {
     #[serde(default)]
     pub discord_pending: Option<bool>,
     /// EI parse completion tracking for parallel pipeline.
-    /// Some(true) = EI parse finished, Some(false) = EI parse failed, None = not started.
-    #[serde(default)]
-    pub ei_done: Option<bool>,
+        /// Some(true) = EI parse finished, Some(false) = EI parse failed, None = not started.
+        #[serde(default)]
+        pub ei_done: Option<bool>,
+        /// Provenance for each mode flag. Values: "ei", "evtc", "dps.report",
+        /// "allowlist", or "unknown". These let the backfill avoid re-checking a
+        /// flag that already has a trustworthy source.
+        #[serde(default)]
+        pub cm_source: Option<String>,
+        #[serde(default)]
+        pub lcm_source: Option<String>,
+        #[serde(default)]
+        pub qp_source: Option<String>,
     /// dps.report upload completion tracking for parallel pipeline.
     /// Some(true) = upload finished, Some(false) = upload failed, None = not started.
     #[serde(default)]
@@ -1411,8 +1420,542 @@ pub fn is_legendary_cm(json: &Value) -> bool {
     false
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeBackfillArgs {
+    /// Run the EI pass for Ura/convergence-eligible records whose local parser
+    /// cannot decide LCM. Default false: startup and the safe pass stay local.
+    #[serde(default)]
+    pub allow_ei: bool,
+    /// Maximum EI records to attempt in this run. 0/None = no EI limit when
+    /// allow_ei is true; the UI uses a bounded batch so a long parse is resumable.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct ModeBackfillResult {
+    pub defaults_done: bool,
+    pub ei_done: bool,
+    pub processed: usize,
+    pub fixed: usize,
+    pub ei_attempted: usize,
+    pub ei_resolved: usize,
+    pub ei_failed: usize,
+    pub remaining_ei: usize,
+    pub canceled: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ModeBackfillProgress {
+    phase: String,
+    processed: usize,
+    total: usize,
+    fixed: usize,
+    current_boss: String,
+    remaining_ei: usize,
+    done: bool,
+}
+
+static MODE_BACKFILL_RUNNING: AtomicBool = AtomicBool::new(false);
+static MODE_BACKFILL_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+struct ModeBackfillGuard;
+impl Drop for ModeBackfillGuard {
+    fn drop(&mut self) {
+        MODE_BACKFILL_RUNNING.store(false, Ordering::Relaxed);
+    }
+}
+
+fn mode_boss_name(rec: &UploadRecord) -> String {
+    rec.boss_name
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "")
+}
+
+fn mode_is_convergence(rec: &UploadRecord) -> bool {
+    rec.is_convergence == Some(true)
+}
+
+fn mode_cm_eligible(rec: &UploadRecord) -> bool {
+    mode_is_convergence(rec) || boss_cm_eligible(&mode_boss_name(rec))
+}
+
+fn mode_lcm_eligible(rec: &UploadRecord) -> bool {
+    mode_is_convergence(rec) || boss_lcm_eligible(&mode_boss_name(rec))
+}
+
+fn mode_qp_eligible(rec: &UploadRecord) -> bool {
+    quick_play_boss(&mode_boss_name(rec))
+}
+
+fn mode_local_modes(rec: &UploadRecord) -> (Option<bool>, Option<bool>, Option<bool>) {
+    if rec.file_path.is_empty() {
+        return (None, None, None);
+    }
+    let bytes = match std::fs::read(&rec.file_path) {
+        Ok(b) => b,
+        Err(_) => return (None, None, None),
+    };
+    (
+        crate::evtc_parser::parse_is_cm(&bytes),
+        crate::evtc_parser::parse_is_lcm(&bytes),
+        crate::evtc_parser::parse_is_quick_play(&bytes),
+    )
+}
+
+fn mode_ei_fields(ei: &Value, boss_clean: &str) -> (Option<bool>, Option<bool>, Option<bool>) {
+    let cm = ei.get("isCM").and_then(|v| v.as_bool());
+    let lcm = ei
+        .get("isLegendaryCM")
+        .and_then(|v| v.as_bool())
+        .or_else(|| ei.get("isCMLegendary").and_then(|v| v.as_bool()))
+        .or_else(|| ei.get("isLegendaryCm").and_then(|v| v.as_bool()))
+        .or_else(|| if is_legendary_cm(ei) { Some(true) } else { None });
+    let qp = if quick_play_boss(boss_clean) {
+        let has_qp_buff = ei
+            .get("presentInstanceBuffs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|entry| {
+                    entry
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_u64())
+                        .map(|id| crate::ei_ids::QUICK_PLAY_BUFF_IDS.contains(&(id as u32)))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if has_qp_buff { Some(true) } else { None }
+    } else {
+        None
+    };
+    (cm, lcm, qp)
+}
+
+/// Safe, local-only defaults. Fills only missing/wrong negatives that the
+/// eligibility tables can prove; never calls EI or dps.report.
+fn apply_mode_defaults(rec: &mut UploadRecord) -> bool {
+    let (l_cm, l_lcm, l_qp) = mode_local_modes(rec);
+    let is_conv = mode_is_convergence(rec);
+    let cm_ok = mode_cm_eligible(rec);
+    let lcm_ok = mode_lcm_eligible(rec);
+    let qp_ok = mode_qp_eligible(rec);
+    let mut changed = false;
+
+    if is_conv {
+        // Convergences are never LCM. Local CM/QP parse is the authority.
+        if let Some(v) = l_cm {
+            if rec.is_cm != Some(v) {
+                rec.is_cm = Some(v);
+                rec.cm_source = Some("evtc".into());
+                changed = true;
+            }
+        }
+        if rec.is_lcm != Some(false) {
+            rec.is_lcm = Some(false);
+            rec.lcm_source = Some("allowlist".into());
+            changed = true;
+        }
+        if qp_ok {
+            if let Some(v) = l_qp {
+                if rec.is_quick_play != Some(v) {
+                    rec.is_quick_play = Some(v);
+                    rec.qp_source = Some("evtc".into());
+                    changed = true;
+                }
+            }
+        } else if rec.is_quick_play.is_none() {
+            rec.is_quick_play = Some(false);
+            rec.qp_source = Some("allowlist".into());
+            changed = true;
+        }
+        return changed;
+    }
+
+    // CM: fill missing; correct a stale false only when local says CM and the
+    // boss is CM-eligible. Do not downgrade a true value without EI.
+    if rec.is_cm.is_none() {
+        if let Some(v) = l_cm {
+            rec.is_cm = Some(v);
+            rec.cm_source = Some("evtc".into());
+            changed = true;
+        } else if !cm_ok {
+            rec.is_cm = Some(false);
+            rec.cm_source = Some("allowlist".into());
+            changed = true;
+        }
+    } else if rec.is_cm == Some(false) && l_cm == Some(true) && cm_ok {
+        rec.is_cm = Some(true);
+        rec.cm_source = Some("evtc".into());
+        changed = true;
+    }
+
+    // LCM: non-eligible bosses are never LCM. For LCM-eligible bosses, only a
+    // local true is safe here; false/None is left for the EI pass.
+    if !lcm_ok {
+        if rec.is_lcm.is_none() {
+            rec.is_lcm = Some(false);
+            rec.lcm_source = Some("allowlist".into());
+            changed = true;
+        }
+    } else if rec.is_lcm.is_none() || rec.is_lcm == Some(false) {
+        if l_lcm == Some(true) {
+            rec.is_lcm = Some(true);
+            rec.lcm_source = Some("evtc".into());
+            changed = true;
+        }
+    }
+
+    // QP: non-allowlisted bosses are never Quick Play. For allowlisted bosses,
+    // local true wins; a local false/None waits for the EI pass.
+    if !qp_ok {
+        match rec.is_quick_play {
+            None | Some(true) => {
+                rec.is_quick_play = Some(false);
+                rec.qp_source = Some("allowlist".into());
+                changed = true;
+            }
+            _ => {}
+        }
+    } else if rec.is_quick_play.is_none() || rec.is_quick_play == Some(false) {
+        if let Some(v) = l_qp {
+            rec.is_quick_play = Some(v);
+            rec.qp_source = Some("evtc".into());
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn mode_needs_ei(rec: &UploadRecord) -> bool {
+    if mode_is_convergence(rec) || rec.file_path.is_empty() {
+        return false;
+    }
+    // Convergences are handled locally; Ura (and other LCM-eligible bosses)
+    // need EI because the local parser cannot see their LCM statechange.
+    let lcm_ok = rec.is_lcm != Some(true) && mode_lcm_eligible(rec);
+    let cm_missing = rec.is_cm.is_none() && mode_cm_eligible(rec);
+    lcm_ok || cm_missing
+}
+
+fn count_remaining_ei(history: &[UploadRecord]) -> usize {
+    history
+        .iter()
+        .filter(|r| mode_needs_ei(r) && r.ei_done != Some(true))
+        .count()
+}
+
+async fn run_mode_backfill(app: &AppHandle, args: &ModeBackfillArgs) -> ModeBackfillResult {
+    let mut history = crate::config::load_history(app);
+    let total = history.len();
+    if total == 0 {
+        return ModeBackfillResult {
+            defaults_done: false,
+            ei_done: false,
+            processed: 0,
+            fixed: 0,
+            ei_attempted: 0,
+            ei_resolved: 0,
+            ei_failed: 0,
+            remaining_ei: 0,
+            canceled: false,
+        };
+    }
+
+    let limit = args.limit.unwrap_or(usize::MAX);
+    let mut updates: std::collections::HashMap<String, UploadRecord> =
+        std::collections::HashMap::new();
+    let mut processed = 0usize;
+    let mut fixed = 0usize;
+    let mut ei_attempted = 0usize;
+    let mut ei_resolved = 0usize;
+    let mut ei_failed = 0usize;
+
+    let emit_progress = |processed: usize,
+                        fixed: usize,
+                        current_boss: String,
+                        remaining_ei: usize,
+                        done: bool,
+                        phase: &str| {
+        let _ = app.emit(
+            "mode_backfill_progress",
+            ModeBackfillProgress {
+                phase: phase.into(),
+                processed,
+                total,
+                fixed,
+                current_boss,
+                remaining_ei,
+                done,
+            },
+        );
+    };
+
+    emit_progress(
+        0,
+        0,
+        String::new(),
+        count_remaining_ei(&history),
+        false,
+        "defaults",
+    );
+
+    let mut remaining_ei = count_remaining_ei(&history);
+
+        for idx in 0..history.len() {
+            let rec = &mut history[idx];
+
+            if MODE_BACKFILL_CANCELLED.load(Ordering::Relaxed) {
+                let _ = crate::config::merge_history_updates(app, &updates);
+                return ModeBackfillResult {
+                    defaults_done: false,
+                    ei_done: false,
+                    processed,
+                    fixed,
+                    ei_attempted,
+                    ei_resolved,
+                    ei_failed,
+                    remaining_ei,
+                    canceled: true,
+                };
+            }
+
+            let mut changed = apply_mode_defaults(rec);
+        let boss = mode_boss_name(rec);
+        let mut ei_value: Option<Value> = None;
+
+        if args.allow_ei {
+                    if let Some(cached) = crate::ei_runner::cached_local_ei_report(app, &rec.file_path) {
+                        ei_value = Some(cached);
+                        rec.ei_done = Some(true);
+                        ei_resolved += 1;
+                    } else if mode_needs_ei(rec) && ei_attempted < limit {
+                ei_attempted += 1;
+                let path = rec.file_path.clone();
+                let app_handle = app.clone();
+                let run = tokio::task::spawn_blocking(move || {
+                    crate::ei_runner::run_ei(&app_handle, std::path::Path::new(&path))
+                })
+                .await;
+                match run {
+                    Ok(Ok(ei)) => {
+                        ei_value = Some(ei);
+                        rec.ei_done = Some(true);
+                        ei_resolved += 1;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        ei_failed += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(ei) = ei_value {
+            let (e_cm, e_lcm, e_qp) = mode_ei_fields(&ei, &boss);
+            let (l_cm, l_lcm, l_qp) = mode_local_modes(rec);
+
+            // CM: EI is authoritative when it has an answer; otherwise local.
+            if let Some(v) = e_cm {
+                if rec.is_cm != Some(v) {
+                    rec.is_cm = Some(v);
+                    rec.cm_source = Some("ei".into());
+                    changed = true;
+                }
+            } else if let Some(v) = l_cm {
+                if rec.is_cm != Some(v) {
+                    rec.is_cm = Some(v);
+                    rec.cm_source = Some("evtc".into());
+                    changed = true;
+                }
+            }
+            if e_lcm == Some(true) && rec.is_cm.is_none() {
+                rec.is_cm = Some(true);
+                rec.cm_source = Some("ei".into());
+                changed = true;
+            }
+
+            // LCM: a local true wins; otherwise EI; otherwise non-eligible false.
+            if l_lcm == Some(true) {
+                if rec.is_lcm != Some(true) {
+                    rec.is_lcm = Some(true);
+                    rec.lcm_source = Some("evtc".into());
+                    changed = true;
+                }
+            } else if let Some(v) = e_lcm {
+                if rec.is_lcm != Some(v) {
+                    rec.is_lcm = Some(v);
+                    rec.lcm_source = Some("ei".into());
+                    changed = true;
+                }
+            } else if !mode_lcm_eligible(rec) && rec.is_lcm.is_none() {
+                rec.is_lcm = Some(false);
+                rec.lcm_source = Some("allowlist".into());
+                changed = true;
+            }
+
+            // QP: local buff scan wins; then EI buffs; then non-allowlist false.
+            if let Some(v) = l_qp {
+                if rec.is_quick_play != Some(v) {
+                    rec.is_quick_play = Some(v);
+                    rec.qp_source = Some("evtc".into());
+                    changed = true;
+                }
+            } else if e_qp == Some(true) {
+                if rec.is_quick_play != Some(true) {
+                    rec.is_quick_play = Some(true);
+                    rec.qp_source = Some("ei-buffs".into());
+                    changed = true;
+                }
+            } else if !mode_qp_eligible(rec) && rec.is_quick_play.is_none() {
+                rec.is_quick_play = Some(false);
+                rec.qp_source = Some("allowlist".into());
+                changed = true;
+            }
+        }
+
+        if changed {
+            updates.insert(rec.file_path.clone(), rec.clone());
+            fixed += 1;
+        }
+        processed += 1;
+
+                if processed % 25 == 0 {
+                                    let boss_name = rec.boss_name.clone().unwrap_or_default();
+                                    remaining_ei = count_remaining_ei(&history);
+                                    emit_progress(
+                                        processed,
+                                        fixed,
+                                        boss_name,
+                                        remaining_ei,
+                                        false,
+                                        if args.allow_ei { "ei" } else { "defaults" },
+                                    );
+                                }
+            }
+
+            remaining_ei = count_remaining_ei(&history);
+            if !args.dry_run {
+                let _ = crate::config::merge_history_updates(app, &updates);
+
+                let mut cfg = crate::config::load_config(app);
+                cfg.mode_backfill_defaults_done = true;
+                if args.allow_ei && remaining_ei == 0 {
+                    cfg.mode_backfill_ei_done = true;
+                }
+                let _ = crate::config::save_config(app, &cfg);
+            }
+
+            emit_progress(
+                processed,
+                fixed,
+                String::new(),
+                remaining_ei,
+                true,
+                if args.allow_ei { "ei" } else { "defaults" },
+            );
+
+            ModeBackfillResult {
+                defaults_done: !args.dry_run,
+                ei_done: !args.dry_run && args.allow_ei && remaining_ei == 0,
+                processed,
+                fixed,
+                ei_attempted,
+                ei_resolved,
+                ei_failed,
+                remaining_ei,
+                canceled: false,
+            }
+}
+
+/// Safe mode-flag backfill. The default pass is local-only (EVTC/eligibility);
+/// EI is opt-in and bounded. No dps.report network calls are made by this path.
+#[tauri::command]
+pub async fn backfill_mode_history(
+    app: AppHandle,
+    args: ModeBackfillArgs,
+) -> Result<ModeBackfillResult, String> {
+    if MODE_BACKFILL_RUNNING.swap(true, Ordering::Relaxed) {
+        return Err("Mode backfill is already running".to_string());
+    }
+    let _guard = ModeBackfillGuard;
+    MODE_BACKFILL_CANCELLED.store(false, Ordering::Relaxed);
+
+    // The safe pass is a one-time migration; don't repeat it on every launch.
+    if !args.allow_ei && crate::config::load_config(&app).mode_backfill_defaults_done {
+        return Ok(ModeBackfillResult {
+            defaults_done: true,
+            ei_done: crate::config::load_config(&app).mode_backfill_ei_done,
+            processed: 0,
+            fixed: 0,
+            ei_attempted: 0,
+            ei_resolved: 0,
+            ei_failed: 0,
+            remaining_ei: count_remaining_ei(&crate::config::load_history(&app)),
+            canceled: false,
+        });
+    }
+
+    let result = run_mode_backfill(&app, &args).await;
+    let _ = app.emit(
+        "mode_backfill_progress",
+        ModeBackfillProgress {
+            phase: "done".into(),
+            processed: result.processed,
+            total: result.processed,
+            fixed: result.fixed,
+            current_boss: String::new(),
+            remaining_ei: result.remaining_ei,
+            done: true,
+        },
+    );
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn cancel_mode_backfill() {
+    MODE_BACKFILL_CANCELLED.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn get_mode_backfill_status(app: AppHandle) -> ModeBackfillResult {
+    let cfg = crate::config::load_config(&app);
+    let history = crate::config::load_history(&app);
+    ModeBackfillResult {
+        defaults_done: cfg.mode_backfill_defaults_done,
+        ei_done: cfg.mode_backfill_ei_done,
+        processed: 0,
+        fixed: 0,
+        ei_attempted: 0,
+        ei_resolved: 0,
+        ei_failed: 0,
+        remaining_ei: count_remaining_ei(&history),
+        canceled: false,
+    }
+}
+
 /// Re-derive is_cm/is_lcm for all history records where the flag is missing but the log can be re-parsed.
+#[allow(dead_code)]
 pub async fn repair_history_cm_flags(app: AppHandle) {
+    // Legacy entry point. The startup path now uses the safe local-only
+    // backfill; this old network sweep is no longer called.
+    let args = ModeBackfillArgs {
+        allow_ei: false,
+        limit: None,
+        dry_run: false,
+    };
+    let _ = backfill_mode_history(app, args).await;
+}
+
+/// Old network implementation kept only as a reference; not called.
+#[allow(dead_code)]
+async fn repair_history_cm_flags_legacy_network(app: AppHandle) {
     use std::time::Duration as StdDuration;
     let snapshot = crate::config::load_history(&app);
     if snapshot.is_empty() {
@@ -2663,11 +3206,14 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
         ei_done: None,
         upload_done: None,
         ei_log_id: None,
-        ei_version: None,
-        is_favorite: None,
-    };
+                ei_version: None,
+                is_favorite: None,
+                cm_source: None,
+                lcm_source: None,
+                qp_source: None,
+            };
 
-    let mut diag = Diagnostics::new(file_name.clone(), &path);
+            let mut diag = Diagnostics::new(file_name.clone(), &path);
 
     let file_bytes = match file_bytes_opt {
         Some(b) => b,
@@ -5529,11 +6075,14 @@ pub async fn test_webhook(webhook: DiscordWebhook) -> Result<String, String> {
         cerus_empowered_stacks: None,
         ura_health_regen: None,
         ei_done: None,
-        upload_done: None,
-        ei_log_id: None,
-        ei_version: None,
-    };
-    let mention_str = if !webhook.mention_roles.is_empty() {
+                upload_done: None,
+                ei_log_id: None,
+                ei_version: None,
+                cm_source: None,
+                lcm_source: None,
+                qp_source: None,
+            };
+            let mention_str = if !webhook.mention_roles.is_empty() {
         let tokens: Vec<&str> = webhook
             .mention_roles
             .iter()

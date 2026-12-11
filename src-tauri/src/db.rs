@@ -50,6 +50,30 @@ pub fn open_db(app: &AppHandle) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// Add a column to an existing table if it is not already present.
+/// SQLite has no ADD COLUMN IF NOT EXISTS, so this keeps old databases working
+/// when new provenance fields are introduced.
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == column);
+    drop(stmt);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// Create the history table + indexes if they don't exist yet.
 pub fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
@@ -103,10 +127,13 @@ pub fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             local_fallback   INTEGER DEFAULT 0,
             dragonvoid_add_evidence TEXT,
             cerus_empowered_stacks INTEGER,
-            is_favorite      INTEGER
-        );
+                        is_favorite      INTEGER,
+                        cm_source        TEXT,
+                        lcm_source       TEXT,
+                        qp_source        TEXT
+                    );
 
-        CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history(timestamp DESC);
+                    CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history(timestamp DESC);
         CREATE INDEX IF NOT EXISTS idx_history_boss      ON history(boss_name);
         CREATE INDEX IF NOT EXISTS idx_history_status    ON history(status);
         CREATE INDEX IF NOT EXISTS idx_history_cm        ON history(is_cm);
@@ -171,10 +198,15 @@ pub fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             role     TEXT NOT NULL,
             position INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (slot_id, role)
-        );",
-    )?;
-    Ok(())
-}
+        );"
+        )?;
+        // Migrate databases created before the mode-provenance columns existed.
+                    ensure_column(conn, "history", "cm_source", "TEXT")?;
+                    ensure_column(conn, "history", "lcm_source", "TEXT")?;
+                    ensure_column(conn, "history", "qp_source", "TEXT")?;
+
+                    Ok(())
+                }
 
 /// Quick helper: does the DB file already exist on disk?
 pub fn db_exists(app: &AppHandle) -> bool {
@@ -257,11 +289,11 @@ pub fn insert_record_pub(conn: &Connection, r: &crate::uploader::UploadRecord) -
             is_story, map_id, notes, wingman_status, wingman_account, discord_pending,
             ei_done, upload_done, vl_rank, boss_icon, instance_name, bosses_hp,
             bosses_phases, local_fallback, dragonvoid_add_evidence, cerus_empowered_stacks,
-            is_favorite
-        ) VALUES (
+                        is_favorite, cm_source, lcm_source, qp_source
+                    ) VALUES (
             ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
             ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
-            ?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50
+            ?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53
         )",
         rusqlite::params![
             r.file_path,
@@ -313,8 +345,11 @@ pub fn insert_record_pub(conn: &Connection, r: &crate::uploader::UploadRecord) -
             r.local_fallback as i64,
             r.dragonvoid_add_evidence.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
             r.cerus_empowered_stacks.map(|n| n as i64),
-            r.is_favorite.map(|b| b as i64),
-        ],
+                        r.is_favorite.map(|b| b as i64),
+                        r.cm_source,
+                        r.lcm_source,
+                        r.qp_source,
+                    ],
     )?;
     Ok(())
 }

@@ -181,6 +181,12 @@ pub struct AppConfig {
     pub wingman_accounts: Vec<String>,
     #[serde(default)]
     pub vloxx_lcm_repair_done: bool,
+    /// Mode-flag backfill progress. The safe/local pass runs once; the EI pass
+    /// is manual/batched and only runs when the user asks for it.
+    #[serde(default)]
+    pub mode_backfill_defaults_done: bool,
+    #[serde(default)]
+    pub mode_backfill_ei_done: bool,
     /// When false (default), WvW logs (arcdps boss_id == 1) are never read or
     /// detected — the app stays PvE-focused. When true, WvW logs appear as their
     /// own "World vs World" group, excluded from Wingman uploads.
@@ -429,6 +435,8 @@ impl Default for AppConfig {
             wingman_account: String::new(),
             wingman_accounts: Vec::new(),
             vloxx_lcm_repair_done: false,
+            mode_backfill_defaults_done: false,
+            mode_backfill_ei_done: false,
             wvw_enabled: false,
             max_concurrent_uploads: 2,
             upload_paused: false,
@@ -587,7 +595,8 @@ pub fn load_history(app: &AppHandle) -> Vec<crate::uploader::UploadRecord> {
     // Prefer the SQLite store once migration has happened.
     if crate::db::db_exists(app) {
         if let Ok(conn) = crate::db::open_db(app) {
-            if let Ok(mut stmt) = conn.prepare("SELECT file_path, file_name, timestamp, status, stage, url, boss_name, success, duration, is_cm, cm_verified, is_lcm, is_quick_play, num_players, players, error_msg, boss_hp_left, ca_arms, twin_largos, eyes, voice_claw, aetherblade, old_lions_court, diagnostics, is_convergence, kaineng_phases, ura_health_regen, is_wvw, wvw_enemy_count, recorded_account, recorded_at, boss_duration, group_dps, is_story, map_id, notes, wingman_status, wingman_account, discord_pending, ei_done, upload_done, vl_rank, boss_icon, instance_name, bosses_hp, bosses_phases, local_fallback, dragonvoid_add_evidence, cerus_empowered_stacks, is_favorite FROM history") {
+            if let Ok(mut stmt) = conn.prepare("SELECT file_path, file_name, timestamp, status, stage, url, boss_name, success, duration, is_cm, cm_verified, is_lcm, is_quick_play, num_players, players, error_msg, boss_hp_left, ca_arms, twin_largos, eyes, voice_claw, aetherblade, old_lions_court, diagnostics, is_convergence, kaineng_phases, ura_health_regen, is_wvw, wvw_enemy_count, recorded_account, recorded_at, boss_duration, group_dps, is_story, map_id, notes, wingman_status, wingman_account, discord_pending, ei_done, upload_done, vl_rank, boss_icon, instance_name, bosses_hp, bosses_phases, local_fallback, dragonvoid_add_evidence, cerus_empowered_stacks, is_favorite,
+            cm_source, lcm_source, qp_source FROM history") {
                 let rows = stmt.query_map([], |row| {
                     Ok(crate::uploader::UploadRecord {
                         file_path: row.get(0)?,
@@ -642,6 +651,9 @@ pub fn load_history(app: &AppHandle) -> Vec<crate::uploader::UploadRecord> {
                         ei_log_id: None,
                         ei_version: None,
                         is_favorite: row.get::<_, Option<i64>>(49).ok().flatten().map(|v| v != 0),
+                        cm_source: row.get::<_, Option<String>>(50).ok().flatten(),
+                        lcm_source: row.get::<_, Option<String>>(51).ok().flatten(),
+                        qp_source: row.get::<_, Option<String>>(52).ok().flatten(),
                     })
                 });
                 if let Ok(mapped) = rows {
