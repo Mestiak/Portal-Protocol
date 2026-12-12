@@ -7473,24 +7473,28 @@ async function testWebhook(wh: any) {
         <ApiTracker accounts={gw2_accounts} onSaveAccounts={(val) => { gw2_accounts = val; }} uploadedLogs={allHistory} />
       </div>
     {:else if activeTab === "history"}
-      {#if selectedLogs.size > 0}
-        <div class="copy-toolbar">
-          <span class="copy-count">{selectedLogs.size} log{selectedLogs.size > 1 ? 's' : ''} selected</span>
-          <button class="btn btn-copy" onclick={() => copySelectedLinks(filteredHistory)} title="Copy links for the selected logs">
-            <i class="fa-solid fa-copy" style="margin-right: 4px;"></i> Copy Selected Links
-          </button>
-          <button class="btn btn-move" onclick={() => moveSelectedToFolder(filteredHistory)} title="Save selected logs into a Folder">
-            <i class="fa-solid fa-folder-plus" style="margin-right: 4px;"></i> Move to Folder
-          </button>
-          <button class="btn btn-clear" onclick={() => selectedLogs = new Set()}>
-            <i class="fa-solid fa-xmark" style="margin-right: 4px;"></i> Clear Selection
-          </button>
-        </div>
-      {/if}
-      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel history-view-panel" style="height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+        {#if selectedLogs.size > 0}
+          <div class="copy-toolbar history-selection-toolbar">
+            <span class="copy-count">{selectedLogs.size} log{selectedLogs.size > 1 ? 's' : ''} selected</span>
+            <button class="btn btn-copy" onclick={() => copySelectedLinks(filteredHistory)} title="Copy links for the selected logs">
+              <i class="fa-solid fa-copy" style="margin-right: 4px;"></i> Copy Selected Links
+            </button>
+            <button class="btn btn-move" onclick={() => moveSelectedToFolder(filteredHistory)} title="Save selected logs into a Folder">
+              <i class="fa-solid fa-folder-plus" style="margin-right: 4px;"></i> Move to Folder
+            </button>
+            <button class="btn btn-discord" onclick={() => showFormatterPanel = !showFormatterPanel}>
+              <i class="fa-solid fa-wand-magic-sparkles" style="margin-right: 4px;"></i> Log Formatter
+            </button>
+            <button class="btn btn-clear" onclick={() => selectedLogs = new Set()}>
+              <i class="fa-solid fa-xmark" style="margin-right: 4px;"></i> Clear Selection
+            </button>
+          </div>
+        {/if}
 
 
-<!-- repair badge UI removed -->
+        <div class="history-view-content">
+        <!-- repair badge UI removed -->
         <div class="feed-header-row">
         <div>
           <h2 class="feed-title">Uploads History</h2>
@@ -7604,6 +7608,7 @@ async function testWebhook(wh: any) {
           <button class="action-btn" onclick={() => historyPage = Math.max(0, Math.ceil(historyTotalCount / historyLimit) - 1)} disabled={(historyPage + 1) * historyLimit >= historyTotalCount}>Last »</button>
         </div>
       {/if}
+        </div>
       </div>
     {:else if SHOW_SQUAD_PLANNER && activeTab === "squad"}
       <PlannerTab prefersReducedMotion={prefersReducedMotion} />
