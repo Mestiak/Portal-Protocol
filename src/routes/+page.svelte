@@ -673,9 +673,16 @@
           ]
         },
         {
+          category: "🧾 Log Formatter",
+          items: [
+            { title: "Composer Modal", desc: "Format selected logs for Discord in a composer: remove or restore individual logs, set a custom header, include results, convergence time, boss time, dates, specs or the best pull, and view a live rendered or code preview. It reports omitted logs, splits content that exceeds Discord's 2000-character limit, and downloads a .txt file." },
+            { title: "History Toolbar", desc: "The History toolbar stays visible while scrolling and now includes a Log Formatter button, so you can format the logs you are viewing without leaving the tab." }
+          ]
+        },
+        {
           category: "🧭 History Filtering",
           items: [
-            { title: "Filter Your History", desc: "The History tab now filters by result (success or failed), encounter type (raid, strike, fractal, convergence), mode (Normal, CM, LCM, Quick Play), boss, rank, profession, date range, and free text for a boss, player or account. The Filters button shows how many filters are active, and Clear All Filters resets them." },
+            { title: "Filter Your History", desc: "The History tab now filters by result (success or failed), encounter type (raid, strike, fractal, convergence), mode (Normal, CM, LCM, Quick Play), boss, rank, profession, date range (including custom), has notes/favorites, and free text for a boss, player or account. The Filters button shows how many filters are active, and Clear All Filters resets them." },
             { title: "Counts That Match", desc: "The counter now shows how many logs match your filters, for example \"Showing 2280 of 4493\", instead of the number on the current page. You can see at a glance how much of your history a filter covers." },
             { title: "Faster History Loading", desc: "The History tab now asks the database for just the 25 logs on the current page and runs the filter there, so opening History or changing a filter no longer waits for all of your logs to be read first." }
           ]
@@ -685,7 +692,10 @@
           items: [
             { title: "Old Lion's Court CM Logs", desc: "CM logs for Old Lion's Court were being shown as Normal Mode. The parser now recognizes all three color variants in both modes, so those logs show the correct mode and CM badges." },
             { title: "Skipped Logs Say Why", desc: "When a log is skipped because it is already in your history, the queue row now says so under the file name, and the message explains it instead of looking like a generic queue update." },
-            { title: "No Stale Content When Switching Tabs", desc: "Switching between Uploads, Analytics, History and the other tabs no longer leaves the previous view on screen for a moment, such as content appearing at the bottom before the new view settles. The views now transition in the same space." }
+            { title: "No Stale Content When Switching Tabs", desc: "Switching between Uploads, Analytics, History and the other tabs no longer leaves the previous view on screen for a moment, such as content appearing at the bottom before the new view settles. The views now transition in the same space." },
+            { title: "Best Pull Line", desc: "The Best Pull line now handles fights without HP and uses consistent wording, so it does not show a misleading number or disappear on supported logs." },
+            { title: "Preview Position", desc: "Toggling Log Formatter options no longer displaces the preview to the bottom; it stays in place while the formatted output updates." },
+            { title: "Accessibility & Copy Status", desc: "Screen-reader labels on the formatter controls are clearer, and the copy/split status announces when output is too long for one message or when a split is active." }
           ]
         },
         {
