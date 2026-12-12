@@ -1277,6 +1277,21 @@ async fn export_config(app: AppHandle) -> Result<String, String> {
         })
 }
 
+/// Save arbitrary text through a native save dialog (used by the formatter .txt export).
+#[tauri::command]
+async fn save_text_file(content: String, default_name: String) -> Result<String, String> {
+    let path = rfd::AsyncFileDialog::new()
+        .set_title("Save formatted logs")
+        .add_filter("Text file", &["txt"])
+        .set_file_name(&default_name)
+        .save_file()
+        .await
+        .map(|p| p.path().to_string_lossy().to_string())
+        .ok_or_else(|| "Save cancelled".to_string())?;
+    std::fs::write(&path, content).map_err(|e| format!("Write failed: {}", e))?;
+    Ok(path)
+}
+
 #[tauri::command]
 async fn import_config(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let picked = rfd::AsyncFileDialog::new()
@@ -1543,6 +1558,7 @@ pub fn run() {
             get_vl_rank_catalog,
             set_vl_ranks,
             export_config,
+            save_text_file,
             import_config,
             parse_local_revealed_sources,
             load_stats_cache,

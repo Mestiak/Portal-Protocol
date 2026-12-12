@@ -1,6 +1,9 @@
 <!-- Log Formatter composer modal: options, per-log control, rendered/code preview, limit handling. -->
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
+  import { onDestroy, onMount, tick } from "svelte";
+  import { cubicOut } from "svelte/easing";
+  import { fade, fly } from "svelte/transition";
   import {
     analyzeLogFormatter,
     renderDiscordMarkdown,
@@ -30,6 +33,10 @@
     specs: false,
     bestPull: false,
   });
+  // Stable signature of the option set; used to retrigger the preview slide
+  // when options change without remounting on every keystroke.
+  const optionsVersion = $derived(JSON.stringify(options));
+
   let excludedKeys = $state<string[]>([]);
   let view = $state<"rendered" | "code">("rendered");
   let editedCode = $state<string | null>(null);
@@ -39,6 +46,17 @@
   let copyStatus = $state<{ kind: "ok" | "error"; text: string } | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
   let lastFocused: HTMLElement | null = null;
+  let reduceMotion = $state(false);
+
+  onMount(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    reduceMotion = mq.matches;
+    const onChange = (event: MediaQueryListEvent) => {
+      reduceMotion = event.matches;
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  });
 
   function logKey(log: FormatterLog, index: number): string {
     return (
@@ -199,18 +217,20 @@
     );
   }
 
-  function downloadTxt() {
-    const blob = new Blob([displayText], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    const stamp = new Date().toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `log-formatter-${stamp}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatus("ok", "Downloaded .txt");
+  async function downloadTxt() {
+    if (outputCount === 0) return;
+    try {
+      const path = await invoke<string>("save_text_file", {
+        content: displayText,
+        defaultName: `log-formatter-${new Date().toISOString().slice(0, 10)}.txt`,
+      });
+      const fileName = path.split(/[\\/]/).pop() ?? path;
+      setStatus("ok", `Saved ${fileName}`);
+    } catch (e) {
+      const message = String(e);
+      if (message.toLowerCase().includes("cancel")) return;
+      setStatus("error", `Failed to save .txt: ${message}`);
+    }
   }
 
   function onCodeInput(event: Event) {
@@ -255,10 +275,11 @@
 </script>
 
 {#if open}
-  <div class="fm-overlay">
+  <div class="fm-overlay" transition:fade={{ duration: 150 }}>
     <button type="button" class="fm-backdrop" onclick={onclose} aria-label="Close Log Formatter" tabindex="-1"></button>
     <div
       class="fm-modal"
+      transition:fly={{ y: reduceMotion ? 0 : 12, duration: reduceMotion ? 150 : 180, easing: cubicOut }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="fm-title"
@@ -433,15 +454,23 @@
               {/if}
             </div>
           {:else if view === "rendered"}
-            <div class="fm-preview">{@html renderDiscordMarkdown(displayText)}</div>
+            {#key optionsVersion + ":" + generatedText}
+              <div
+                class="fm-preview"
+                transition:fly={{ x: reduceMotion ? 0 : 12, duration: reduceMotion ? 150 : 180, easing: cubicOut }}
+              >{@html renderDiscordMarkdown(displayText)}</div>
+            {/key}
           {:else}
-            <textarea
-              class="fm-code"
-              value={codeDraft}
-              oninput={onCodeInput}
-              spellcheck="false"
-              aria-label="Formatted log output (code view)"
-            ></textarea>
+            {#key optionsVersion + ":code"}
+              <textarea
+                class="fm-code"
+                value={codeDraft}
+                oninput={onCodeInput}
+                spellcheck="false"
+                aria-label="Formatted log output (code view)"
+                transition:fly={{ x: reduceMotion ? 0 : 12, duration: reduceMotion ? 150 : 180, easing: cubicOut }}
+              ></textarea>
+            {/key}
           {/if}
         </section>
       </div>
