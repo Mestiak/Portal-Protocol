@@ -2117,11 +2117,13 @@ fn detect_outer_nayos_cm(
 /// (skill id `79492`) on any player for the entire fight. This mirrors
 /// `GW2EIEvtcParser/LogLogic/LogLogic.cs`:
 ///
+/// ```text
 ///     // Quickplay
 ///     if (log.PlayerList.Any(x => x.HasBuff(log, SkillIDs.QuickplayBoost, ...)))
 ///         instanceBuffs.Add(new(log.Buffs.BuffsByIDs[SkillIDs.QuickplayBoost], 1, mainPhase));
 ///     else if (log.PlayerList.Any(x => x.HasBuff(log, SkillIDs.QuickplayMorale, ...)))
 ///         instanceBuffs.Add(new(log.Buffs.BuffsByIDs[SkillIDs.QuickplayMorale], 1, mainPhase));
+/// ```
 ///
 /// arcDPS emits these as normal buff events (`is_buff == 1`) keyed on the
 /// skill-id field, so we scan raw events the same way as the convergence CM

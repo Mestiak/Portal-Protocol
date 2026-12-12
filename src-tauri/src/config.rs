@@ -10,6 +10,8 @@ use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 use tauri::Manager;
 
+use crate::history_filter::{row_to_upload_record, HISTORY_COLUMNS};
+
 /// Process-wide guard for history.json read-modify-write sequences.
 ///
 /// ~10 call sites (Tauri command handlers in lib.rs + upload tasks in uploader.rs)
@@ -595,72 +597,9 @@ pub fn load_history(app: &AppHandle) -> Vec<crate::uploader::UploadRecord> {
     // Prefer the SQLite store once migration has happened.
     if crate::db::db_exists(app) {
         if let Ok(conn) = crate::db::open_db(app) {
-            if let Ok(mut stmt) = conn.prepare("SELECT file_path, file_name, timestamp, status, stage, url, boss_name, success, duration, is_cm, cm_verified, is_lcm, is_quick_play, num_players, players, error_msg, boss_hp_left, ca_arms, twin_largos, eyes, voice_claw, aetherblade, old_lions_court, diagnostics, is_convergence, kaineng_phases, ura_health_regen, is_wvw, wvw_enemy_count, recorded_account, recorded_at, boss_duration, group_dps, is_story, map_id, notes, wingman_status, wingman_account, discord_pending, ei_done, upload_done, vl_rank, boss_icon, instance_name, bosses_hp, bosses_phases, local_fallback, dragonvoid_add_evidence, cerus_empowered_stacks, is_favorite,
-            cm_source, lcm_source, qp_source FROM history") {
-                let rows = stmt.query_map([], |row| {
-                    Ok(crate::uploader::UploadRecord {
-                        file_path: row.get(0)?,
-                        file_name: row.get(1)?,
-                        timestamp: row.get(2).unwrap_or_default(),
-                        status: row.get(3).unwrap_or_default(),
-                        stage: row.get(4).ok(),
-                        url: row.get(5).ok(),
-                        boss_name: row.get(6).ok(),
-                        success: row.get::<_, Option<i64>>(7).ok().flatten().map(|v| v != 0),
-                        duration: row.get(8).ok(),
-                        is_cm: row.get::<_, Option<i64>>(9).ok().flatten().map(|v| v != 0),
-                        cm_verified: row.get::<_, Option<i64>>(10).ok().flatten().map(|v| v != 0),
-                        is_lcm: row.get::<_, Option<i64>>(11).ok().flatten().map(|v| v != 0),
-                        is_quick_play: row.get::<_, Option<i64>>(12).ok().flatten().map(|v| v != 0),
-                        num_players: row.get::<_, Option<i64>>(13).ok().flatten().map(|v| v as u32),
-                        players: row.get::<_, Option<String>>(14).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        error_msg: row.get(15).ok(),
-                        boss_hp_left: row.get(16).ok(),
-                        ca_arms: row.get::<_, Option<String>>(17).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        twin_largos: row.get::<_, Option<String>>(18).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        eyes: row.get::<_, Option<String>>(19).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        voice_claw: row.get::<_, Option<String>>(20).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        aetherblade: row.get::<_, Option<String>>(21).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        old_lions_court: row.get::<_, Option<String>>(22).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        diagnostics: row.get::<_, Option<String>>(23).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        is_convergence: row.get::<_, Option<i64>>(24).ok().flatten().map(|v| v != 0),
-                        kaineng_phases: row.get::<_, Option<String>>(25).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        ura_health_regen: row.get(26).ok(),
-                        is_wvw: row.get::<_, Option<i64>>(27).ok().flatten().map(|v| v != 0),
-                        wvw_enemy_count: row.get::<_, Option<i64>>(28).ok().flatten().map(|v| v as usize),
-                        recorded_account: row.get(29).ok(),
-                        recorded_at: row.get(30).ok(),
-                        boss_duration: row.get(31).ok(),
-                        group_dps: row.get(32).ok(),
-                        is_story: row.get::<_, Option<i64>>(33).ok().flatten().map(|v| v != 0),
-                        map_id: row.get::<_, Option<i64>>(34).ok().flatten().map(|v| v as u16),
-                        notes: row.get::<_, Option<String>>(35).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
-                        wingman_status: row.get(36).ok(),
-                        wingman_account: row.get(37).ok(),
-                        discord_pending: row.get::<_, Option<i64>>(38).ok().flatten().map(|v| v != 0),
-                        ei_done: row.get::<_, Option<i64>>(39).ok().flatten().map(|v| v != 0),
-                        upload_done: row.get::<_, Option<i64>>(40).ok().flatten().map(|v| v != 0),
-                        vl_rank: row.get::<_, Option<String>>(41).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        boss_icon: row.get(42).ok(),
-                        instance_name: row.get(43).ok(),
-                        bosses_hp: row.get::<_, Option<String>>(44).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        bosses_phases: row.get::<_, Option<String>>(45).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        local_fallback: row.get::<_, Option<i64>>(46).ok().flatten().map(|v| v != 0).unwrap_or(false),
-                        dragonvoid_add_evidence: row.get::<_, Option<String>>(47).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()),
-                        cerus_empowered_stacks: row.get::<_, Option<i64>>(48).ok().flatten().map(|v| v as u32),
-                        ei_log_id: None,
-                        ei_version: None,
-                        is_favorite: row.get::<_, Option<i64>>(49).ok().flatten().map(|v| v != 0),
-                        cm_source: row.get::<_, Option<String>>(50).ok().flatten(),
-                        lcm_source: row.get::<_, Option<String>>(51).ok().flatten(),
-                        qp_source: row.get::<_, Option<String>>(52).ok().flatten(),
-                    })
-                });
-                if let Ok(mapped) = rows {
-                    let out: Vec<_> = mapped.filter_map(|r| r.ok()).collect();
-                    if !out.is_empty() {
-                        return out;
-                    }
+            if let Ok(mut stmt) = conn.prepare(&format!("SELECT {HISTORY_COLUMNS} FROM history")) {
+                if let Ok(rows) = stmt.query_map([], row_to_upload_record) {
+                    return rows.filter_map(|row| row.ok()).collect();
                 }
             }
         }
@@ -692,11 +631,16 @@ pub fn save_history(
             crate::db::insert_record_pub(&tx, rec).map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        // Keep the watcher dedup set in sync with every persisted history write,
+        // including records added earlier in the same session.
+        crate::config::invalidate_history_set(app);
         return Ok(());
     }
     let path = get_history_path(app);
     let json = serde_json::to_string(history).map_err(|e| e.to_string())?;
-    write_atomic(&path, json.as_bytes())
+    write_atomic(&path, json.as_bytes())?;
+    crate::config::invalidate_history_set(app);
+    Ok(())
 }
 
 /// Normalize a log file path: forward slashes, trim, lowercase — for dedup comparisons.
@@ -709,22 +653,73 @@ pub fn normalize_path(path: &str) -> String {
     replaced.to_lowercase()
 }
 
-/// In-memory set of normalized file paths present in history.json.
+fn paths_from_strings(paths: impl IntoIterator<Item = String>) -> HashSet<String> {
+    paths.into_iter().map(|path| normalize_path(&path)).collect()
+}
+
+fn paths_from_records(
+    records: impl IntoIterator<Item = crate::uploader::UploadRecord>,
+) -> HashSet<String> {
+    paths_from_strings(records.into_iter().map(|record| record.file_path))
+}
+
+fn paths_from_json(content: &str) -> Option<HashSet<String>> {
+    let history = serde_json::from_str::<Vec<crate::uploader::UploadRecord>>(content).ok()?;
+    Some(paths_from_records(history))
+}
+
+fn paths_from_db(conn: &rusqlite::Connection) -> Option<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT file_path FROM history").ok()?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+    let db_paths: Result<Vec<String>, _> = rows.collect();
+    let db_paths = db_paths.ok()?;
+    if db_paths.is_empty() {
+        return None;
+    }
+    let paths = paths_from_strings(db_paths);
+    Some(paths)
+}
+
+/// In-memory set of normalized file paths present in the history store.
 ///
 /// Loaded once at startup from `load_history_into_set`. Used by
 /// `already_in_history()` to do an O(1) dedup check instead of loading
 /// the full history from disk on every watcher detection.
 pub static HISTORY_FILE_SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-/// Load history.json into the in-memory file-path set. Called once at startup.
+/// Load just the normalized file paths from the current history store.
+///
+/// Reads the `file_path` column from SQLite when possible, otherwise reads
+/// history.json. Callers that only need the dedup set should use this instead
+/// of `load_history`, which parses every record's full payload.
+pub fn load_history_file_paths(app: &AppHandle) -> HashSet<String> {
+    let paths = HashSet::new();
+
+    if crate::db::db_exists(app) {
+        if let Ok(conn) = crate::db::open_db(app) {
+            if let Some(paths) = paths_from_db(&conn) {
+                return paths;
+            }
+        }
+    }
+
+    let path = get_history_path(app);
+    if path.exists() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Some(paths) = paths_from_json(&content) {
+                return paths;
+            }
+        }
+    }
+
+    paths
+}
+
+/// Load history into the in-memory file-path set. Called once at startup.
 pub fn load_history_into_set(app: &AppHandle) {
     let set = HISTORY_FILE_SET.get_or_init(|| Mutex::new(HashSet::new()));
     let mut g = set.lock().unwrap();
-    let history = load_history(app);
-    *g = history
-        .into_iter()
-        .map(|r| normalize_path(&r.file_path))
-        .collect();
+    *g = load_history_file_paths(app);
 }
 
 /// Get a shared reference to the in-memory file-path set.
@@ -732,16 +727,75 @@ pub fn history_file_set() -> Option<std::sync::MutexGuard<'static, HashSet<Strin
     HISTORY_FILE_SET.get().and_then(|s| s.lock().ok())
 }
 
-/// Rebuild the in-memory file-path set from the current history.json on disk.
+/// Rebuild the in-memory file-path set from the current history store on disk.
 pub fn invalidate_history_set(app: &AppHandle) {
     let Some(mut g) = history_file_set() else {
         return;
     };
-    let history = load_history(app);
-    *g = history
-        .into_iter()
-        .map(|r| normalize_path(&r.file_path))
-        .collect();
+    *g = load_history_file_paths(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_set_normalizes_and_dedups() {
+        let set = paths_from_records(vec![
+            crate::uploader::UploadRecord {
+                file_path: "C:/Logs/Fight.zevtc".to_string(),
+                ..Default::default()
+            },
+            crate::uploader::UploadRecord {
+                file_path: "c:\\logs\\fight.zevtc".to_string(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(
+            set,
+            std::collections::HashSet::from([normalize_path("C:/Logs/Fight.zevtc")])
+        );
+    }
+
+    #[test]
+    fn paths_from_json_parses_and_rejects_invalid_json() {
+        let set = paths_from_json(
+            r#"[{"file_name":"A.zevtc","file_path":"C:/Logs/A.zevtc","timestamp":"","status":"Uploaded","notes":[]}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set,
+            std::collections::HashSet::from([normalize_path("C:/Logs/A.zevtc")])
+        );
+
+        assert!(paths_from_json("not json").is_none());
+    }
+
+    #[test]
+    fn paths_from_db_reads_only_the_path_column() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (file_path TEXT, boss_name TEXT);
+             INSERT INTO history VALUES ('C:/Logs/A.zevtc', 'Cerus');
+             INSERT INTO history VALUES ('c:/logs/a.zevtc', NULL);",
+        )
+        .unwrap();
+
+        let set = paths_from_db(&conn).unwrap();
+        assert_eq!(
+            set,
+            std::collections::HashSet::from([normalize_path("C:/Logs/A.zevtc")])
+        );
+    }
+
+    #[test]
+    fn paths_from_db_returns_none_for_an_empty_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE history (file_path TEXT);")
+            .unwrap();
+
+        assert!(paths_from_db(&conn).is_none());
+    }
 }
 
 /// Persisted set of log file paths the user deleted from the Uploads Feed.

@@ -124,16 +124,19 @@ pub fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             instance_name    TEXT,
             bosses_hp        TEXT,
             bosses_phases    TEXT,
-            local_fallback   INTEGER DEFAULT 0,
-            dragonvoid_add_evidence TEXT,
-            cerus_empowered_stacks INTEGER,
-                        is_favorite      INTEGER,
-                        cm_source        TEXT,
-                        lcm_source       TEXT,
-                        qp_source        TEXT
-                    );
+                        local_fallback   INTEGER DEFAULT 0,
+                        dragonvoid_add_evidence TEXT,
+                        cerus_empowered_stacks INTEGER,
+                        boss_key         TEXT,
+                        encounter_type   TEXT,
+                                    is_favorite      INTEGER,
+                                    cm_source        TEXT,
+                                    lcm_source       TEXT,
+                                    qp_source        TEXT
+                                );
+                    CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT);
 
-                    CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history(timestamp DESC);
+                                CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history(timestamp DESC);
         CREATE INDEX IF NOT EXISTS idx_history_boss      ON history(boss_name);
         CREATE INDEX IF NOT EXISTS idx_history_status    ON history(status);
         CREATE INDEX IF NOT EXISTS idx_history_cm        ON history(is_cm);
@@ -201,12 +204,31 @@ pub fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );"
         )?;
         // Migrate databases created before the mode-provenance columns existed.
-                    ensure_column(conn, "history", "cm_source", "TEXT")?;
-                    ensure_column(conn, "history", "lcm_source", "TEXT")?;
-                    ensure_column(conn, "history", "qp_source", "TEXT")?;
+                ensure_column(conn, "history", "cm_source", "TEXT")?;
+                ensure_column(conn, "history", "lcm_source", "TEXT")?;
+                ensure_column(conn, "history", "qp_source", "TEXT")?;
+                ensure_column(conn, "history", "boss_key", "TEXT")?;
+                ensure_column(conn, "history", "encounter_type", "TEXT")?;
 
-                    Ok(())
+                // One-time backfill for rows created before boss_key/encounter_type.
+                let needs_backfill = conn
+                    .query_row(
+                        "SELECT value FROM history_meta WHERE key = 'history_keys_v2'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok()
+                    .as_deref() != Some("1");
+                if needs_backfill {
+                    let changed = crate::history_filter::backfill_history_keys(conn)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO history_meta (key, value) VALUES ('history_keys_v2', ?1)",
+                        rusqlite::params![changed.to_string()],
+                    )?;
                 }
+
+                Ok(())
+            }
 
 /// Quick helper: does the DB file already exist on disk?
 pub fn db_exists(app: &AppHandle) -> bool {
@@ -289,12 +311,13 @@ pub fn insert_record_pub(conn: &Connection, r: &crate::uploader::UploadRecord) -
             is_story, map_id, notes, wingman_status, wingman_account, discord_pending,
             ei_done, upload_done, vl_rank, boss_icon, instance_name, bosses_hp,
             bosses_phases, local_fallback, dragonvoid_add_evidence, cerus_empowered_stacks,
+                        boss_key, encounter_type,
                         is_favorite, cm_source, lcm_source, qp_source
-                    ) VALUES (
-            ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-            ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
-            ?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53
-        )",
+                                ) VALUES (
+                        ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                        ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,
+                        ?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53,?54,?55
+                    )",
         rusqlite::params![
             r.file_path,
             r.file_name,
@@ -345,6 +368,8 @@ pub fn insert_record_pub(conn: &Connection, r: &crate::uploader::UploadRecord) -
             r.local_fallback as i64,
             r.dragonvoid_add_evidence.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
             r.cerus_empowered_stacks.map(|n| n as i64),
+                        crate::history_filter::boss_key_for(r.boss_name.as_deref()),
+                        crate::history_filter::encounter_type_for(r),
                         r.is_favorite.map(|b| b as i64),
                         r.cm_source,
                         r.lcm_source,

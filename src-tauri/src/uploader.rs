@@ -7112,6 +7112,9 @@ mod discord_embed_tests {
             ei_version: None,
             kaineng_phases: None,
             is_favorite: None,
+            cm_source: None,
+            lcm_source: None,
+            qp_source: None,
         }
     }
 
