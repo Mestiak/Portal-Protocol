@@ -201,7 +201,10 @@
     }
     const next = copyIndex + 1;
     if (next >= chunks.length) {
-      setStatus("ok", `Copied ${chunks.length} message${chunks.length === 1 ? "" : "s"} to Discord.`);
+      setStatus(
+        "ok",
+        `Copied ${chunks.length} message${chunks.length === 1 ? "" : "s"} — paste them one by one.`
+      );
       copyIndex = 0;
     } else {
       copyIndex = next;
@@ -363,7 +366,7 @@
                     type="checkbox"
                     checked
                     onchange={(e) => toggleExclude(entry.log, entry.index, e.currentTarget.checked)}
-                    aria-label="Remove {entry.log.boss_name ?? 'log'} from output"
+                    aria-label="Include {entry.log.boss_name ?? 'log'} in output"
                   />
                   <span class="fm-log-main">
                     <span class="fm-log-title">{entry.log.boss_name ?? "Unknown log"}</span>
@@ -455,21 +458,17 @@
             </div>
           {:else if view === "rendered"}
             {#key optionsVersion + ":" + generatedText}
-              <div
-                class="fm-preview"
-                transition:fly={{ x: reduceMotion ? 0 : 12, duration: reduceMotion ? 150 : 180, easing: cubicOut }}
-              >{@html renderDiscordMarkdown(displayText)}</div>
+              <div class="fm-preview fm-preview--swap">{@html renderDiscordMarkdown(displayText)}</div>
             {/key}
           {:else}
             {#key optionsVersion + ":code"}
               <textarea
-                class="fm-code"
-                value={codeDraft}
-                oninput={onCodeInput}
-                spellcheck="false"
-                aria-label="Formatted log output (code view)"
-                transition:fly={{ x: reduceMotion ? 0 : 12, duration: reduceMotion ? 150 : 180, easing: cubicOut }}
-              ></textarea>
+                              class="fm-code fm-code--swap"
+                              value={codeDraft}
+                              oninput={onCodeInput}
+                              spellcheck="false"
+                              aria-label="Formatted log output (code view)"
+                            ></textarea>
             {/key}
           {/if}
         </section>
@@ -621,6 +620,7 @@
     min-height: 0;
     display: grid;
     grid-template-columns: 300px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
   }
 
   .fm-options {
@@ -629,6 +629,7 @@
     gap: 16px;
     padding: 16px;
     overflow-y: auto;
+    min-height: 0;
     border-right: 1px solid var(--border);
   }
 
@@ -639,7 +640,7 @@
     min-width: 0;
     min-height: 0;
     padding: 16px 18px;
-    overflow-y: auto;
+    overflow: hidden;
   }
 
   .fm-section-title {
@@ -891,7 +892,9 @@
   }
 
   .fm-preview {
-    min-height: 220px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
     padding: 16px;
     background: #0b0b0d;
     border: 1px solid var(--border);
@@ -944,8 +947,8 @@
   }
 
   .fm-code {
-    flex: 1;
-    min-height: 320px;
+    flex: 1 1 auto;
+    min-height: 0;
     width: 100%;
     box-sizing: border-box;
     padding: 12px;
@@ -956,13 +959,30 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 12px;
     line-height: 1.5;
-    resize: vertical;
+    overflow-y: auto;
+    resize: none;
   }
 
   .fm-code:focus {
-    outline: none;
-    border-color: var(--accent);
-  }
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .fm-preview--swap,
+    .fm-code--swap {
+      animation: fm-swap-in 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    }
+
+    @keyframes fm-swap-in {
+      from {
+        opacity: 0;
+        transform: translateX(12px);
+      }
+      to {
+        opacity: 1;
+        transform: translateX(0);
+      }
+    }
 
   .fm-footer {
     flex: none;
@@ -1067,8 +1087,13 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .fm-limit-bar span {
-      transition: none;
+      .fm-limit-bar span {
+        transition: none;
+      }
+
+      .fm-preview--swap,
+      .fm-code--swap {
+        animation: none;
+      }
     }
-  }
 </style>

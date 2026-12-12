@@ -75,6 +75,53 @@ export interface FormatterContext {
   dragonvoidWipePoint: (log: FormatterLog) => { name: string; order: number; key: string } | null;
 }
 
+/**
+ * Build one output line for a log, or the Best Pull line when `best` is true.
+ */
+function formatLogLine(
+  log: FormatterLog,
+  options: LogFormatterOptions,
+  ctx: FormatterContext,
+  best: boolean
+): string {
+  const vl = ctx.vlRankLabel(log.boss_name, log.vl_rank);
+  let line = best ? "> **Best Pull** → " : "> ";
+  if (vl) line += `**${vl}** — `;
+  if (!best && log.success === true) line += "**Kill Log** → ";
+  line += log.url ?? "";
+
+  const metaParts: string[] = [];
+  if (options.results) {
+    if (log.success === true) {
+      metaParts.push("Victory");
+    } else if (
+      log.boss_hp_left !== undefined &&
+      log.boss_hp_left !== null &&
+      ctx.shouldShowHpLeft(log)
+    ) {
+      metaParts.push(
+        `Failed - ${log.boss_hp_left.toFixed(2)}% left${log.ura_health_regen === "AHR" ? " AHR" : ""}`
+      );
+    } else {
+      metaParts.push("Failed");
+    }
+  }
+  if (options.bossTime && log.duration) {
+    // Convergences use boss_duration when it was fetched; otherwise omit boss
+    // time rather than duplicating the total convergence time.
+    if (log.is_convergence) {
+      if (log.boss_duration != null) metaParts.push(ctx.formatDuration(log.boss_duration));
+    } else {
+      metaParts.push(ctx.formatDuration(log.duration));
+    }
+  }
+  if (options.dates && log.timestamp) {
+    metaParts.push(log.timestamp.split(" ")[0]);
+  }
+  if (metaParts.length > 0) line += ` *(${metaParts.join(" | ")})*`;
+  return line;
+}
+
 export function buildLogFormatter(
   logs: FormatterLog[],
   options: LogFormatterOptions,
@@ -172,79 +219,14 @@ export function buildLogFormatter(
       for (const l of bosslogs) {
         // Skip the best-pull log here; it's surfaced once at the end.
         if (best && l.url === best.url) continue;
-        if (l.url) {
-          const vl = ctx.vlRankLabel(l.boss_name, l.vl_rank);
-          let logLine = `> `;
-          if (vl) logLine += `**${vl}** — `;
-          if (l.success === true) {
-            logLine += `**Kill Log** → ${l.url}`;
-          } else {
-            logLine += `${l.url}`;
-          }
-          
-          const metaParts: string[] = [];
-          if (options.results) {
-            if (l.success === true) {
-              metaParts.push("Victory");
-            } else if (l.boss_hp_left !== undefined && l.boss_hp_left !== null && ctx.shouldShowHpLeft(l)) {
-              metaParts.push(`Failed - ${l.boss_hp_left.toFixed(2)}% left${l.ura_health_regen === "AHR" ? " AHR" : ""}`);
-            } else {
-              metaParts.push("Failed");
-            }
-          }
-          if (options.bossTime && l.duration) {
-            // Non-convergence logs: duration is the boss/encounter time.
-            // Convergences: only show boss time when boss_duration was actually fetched
-            // (from EI). If unavailable, omit it rather than falling back to the total
-            // convergence time, which would duplicate "Total Convergence Time".
-            if (l.is_convergence) {
-              if (l.boss_duration != null) metaParts.push(ctx.formatDuration(l.boss_duration));
-            } else {
-              metaParts.push(ctx.formatDuration(l.duration));
-            }
-          }
-          if (options.dates && l.timestamp) {
-            metaParts.push(l.timestamp.split(" ")[0]);
-          }
-          
-          if (metaParts.length > 0) {
-            logLine += ` *(${metaParts.join(" | ")})*`;
-          }
-          lines.push(logLine);
-        }
+        if (l.url) lines.push(formatLogLine(l, options, ctx, false));
       }
       if (best) {
         const bestLog = bosslogs.find((l) => l.url === best!.url);
-        const vl = ctx.vlRankLabel(bestLog?.boss_name, bestLog?.vl_rank);
-        let bestLine = `> **Best Pull →** `;
-        if (vl) bestLine += `**${vl}** — `;
-        bestLine += best.url;
-        const metaParts: string[] = [];
-        if (options.results) {
-          if (bestLog?.success === true) {
-            metaParts.push("Victory");
-          } else if (bestLog?.boss_hp_left !== undefined && bestLog?.boss_hp_left !== null) {
-            metaParts.push(`Failed - ${bestLog.boss_hp_left.toFixed(2)}% left${bestLog.ura_health_regen === "AHR" ? " AHR" : ""}`);
-          } else {
-            metaParts.push("Failed");
-          }
-        }
-        if (options.bossTime && bestLog?.duration) {
-          if (bestLog.is_convergence) {
-            if (bestLog.boss_duration != null) metaParts.push(ctx.formatDuration(bestLog.boss_duration));
-          } else {
-            metaParts.push(ctx.formatDuration(bestLog.duration));
-          }
-        }
-        if (options.dates && bestLog?.timestamp) {
-          metaParts.push(bestLog.timestamp.split(" ")[0]);
-        }
-        if (metaParts.length > 0) {
-          bestLine += ` *(${metaParts.join(" | ")})*`;
-        }
-        lines.push(bestLine);
+        if (bestLog) lines.push(formatLogLine(bestLog, options, ctx, true));
       }
     }
+
     const wingAllLogs = [...bossMap.values()].flat();
     const wingConvTotal = wingAllLogs.filter(l => l.is_convergence).reduce((s, l) => s + (l.duration ?? 0), 0);
     if (options.convergenceTime && wingConvTotal > 0) {
@@ -325,78 +307,13 @@ export function buildLogFormatter(
           for (const l of sortedLogs) {
             // Skip the best-pull log here; it's surfaced once at the end.
             if (best && l.url === best.url) continue;
-            if (l.url) {
-              const vl = ctx.vlRankLabel(l.boss_name, l.vl_rank);
-              let logLine = `> `;
-              if (vl) logLine += `**${vl}** — `;
-              if (l.success === true) {
-                logLine += `**Kill Log** → ${l.url}`;
-              } else {
-                logLine += `${l.url}`;
-              }
-              
-              const metaParts: string[] = [];
-              if (options.results) {
-                if (l.success === true) {
-                  metaParts.push("Victory");
-                } else if (l.boss_hp_left !== undefined && l.boss_hp_left !== null && ctx.shouldShowHpLeft(l)) {
-                  metaParts.push(`Failed - ${l.boss_hp_left.toFixed(2)}% left${l.ura_health_regen === "AHR" ? " AHR" : ""}`);
-                } else {
-                  metaParts.push("Failed");
-                }
-              }
-              if (options.bossTime && l.duration) {
-                // Non-convergence logs: duration is the boss/encounter time.
-                // Convergences: only show boss time when boss_duration was actually fetched
-                // (from EI). If unavailable, omit it rather than falling back to the total
-                // convergence time, which would duplicate "Total Convergence Time".
-                if (l.is_convergence) {
-                  if (l.boss_duration != null) metaParts.push(ctx.formatDuration(l.boss_duration));
-                } else {
-                  metaParts.push(ctx.formatDuration(l.duration));
-                }
-              }
-              if (options.dates && l.timestamp) {
-                metaParts.push(l.timestamp.split(" ")[0]);
-              }
-              
-              if (metaParts.length > 0) {
-                logLine += ` *(${metaParts.join(" | ")})*`;
-              }
-              lines.push(logLine);
-            }
+            if (l.url) lines.push(formatLogLine(l, options, ctx, false));
           }
           if (best) {
             const bestLog = sortedLogs.find((l) => l.url === best!.url);
-            const vl = ctx.vlRankLabel(bestLog?.boss_name, bestLog?.vl_rank);
-            let bestLine = `> **Best Pull** → `;
-            if (vl) bestLine += `**${vl}** — `;
-            bestLine += best.url;
-            const metaParts: string[] = [];
-            if (options.results) {
-              if (bestLog?.success === true) {
-                metaParts.push("Victory");
-              } else if (bestLog?.boss_hp_left !== undefined && bestLog?.boss_hp_left !== null && ctx.shouldShowHpLeft(bestLog)) {
-                metaParts.push(`Failed - ${bestLog.boss_hp_left.toFixed(2)}% left${bestLog.ura_health_regen === "AHR" ? " AHR" : ""}`);
-              } else {
-                metaParts.push("Failed");
-              }
-            }
-            if (options.bossTime && bestLog?.duration) {
-              if (bestLog.is_convergence) {
-                if (bestLog.boss_duration != null) metaParts.push(ctx.formatDuration(bestLog.boss_duration));
-              } else {
-                metaParts.push(ctx.formatDuration(bestLog.duration));
-              }
-            }
-            if (options.dates && bestLog?.timestamp) {
-              metaParts.push(bestLog.timestamp.split(" ")[0]);
-            }
-            if (metaParts.length > 0) {
-              bestLine += ` *(${metaParts.join(" | ")})*`;
-            }
-            lines.push(bestLine);
+            if (bestLog) lines.push(formatLogLine(bestLog, options, ctx, true));
           }
+
         }
         lines.push("");
         const catAllLogs = [...bossMap.values()].flat();
