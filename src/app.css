@@ -476,6 +476,21 @@ body {
   min-width: 0;
 }
 
+/* All views share one grid cell so the outgoing/incoming panels overlap during
+   the transition instead of stacking vertically in the content column. */
+.view-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr;
+  grid-template-areas: "stack";
+}
+.view-stage > .view-panel {
+  grid-area: stack;
+  min-height: 0;
+}
+
 /* Narrow-window safeguard: shrink gutters before the sidebar and inner cards
      hit their hard minimums and force a horizontal scrollbar. */
 @media (max-width: 720px) {

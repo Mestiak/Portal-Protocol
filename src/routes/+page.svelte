@@ -391,7 +391,9 @@
   // live without polling. `uploadPaused` reflects the Rust pause gate.
   type QueueEntry = { file_path: string; file_name: string; state: "queued" | "active" | "done" | "skipped" };
   let uploadQueue = $state<QueueEntry[]>([]);
-  let queuedToastCount = $state(0);
+  let pendingQueuedPaths = new Set<string>();
+  let pendingSkipped = 0;
+  let pendingSkippedNames: string[] = [];
   let queueToastTimer: ReturnType<typeof setTimeout> | null = null;
   let uploadPaused = $state(false);
   let queueDrawerOpen = $state(false);
@@ -669,9 +671,19 @@
           ]
         },
         {
+          category: "🧭 History Filtering",
+          items: [
+            { title: "Filter Your History", desc: "The History tab now filters by result (success or failed), encounter type (raid, strike, fractal, convergence), mode (Normal, CM, LCM, Quick Play), boss, rank, profession, date range, and free text for a boss, player or account. The Filters button shows how many filters are active, and Clear All Filters resets them." },
+            { title: "Counts That Match", desc: "The counter now shows how many logs match your filters, for example \"Showing 2280 of 4493\", instead of the number on the current page. You can see at a glance how much of your history a filter covers." },
+            { title: "Faster History Loading", desc: "The History tab now asks the database for just the 25 logs on the current page and runs the filter there, so opening History or changing a filter no longer waits for all of your logs to be read first." }
+          ]
+        },
+        {
           category: "🐞 Bug Fixes",
           items: [
-            { title: "Old Lion's Court CM Logs", desc: "CM logs for Old Lion's Court were being shown as Normal Mode. The parser now recognizes all three color variants in both modes, so those logs show the correct mode and CM badges." }
+            { title: "Old Lion's Court CM Logs", desc: "CM logs for Old Lion's Court were being shown as Normal Mode. The parser now recognizes all three color variants in both modes, so those logs show the correct mode and CM badges." },
+            { title: "Skipped Logs Say Why", desc: "When a log is skipped because it is already in your history, the queue row now says so under the file name, and the message explains it instead of looking like a generic queue update." },
+            { title: "No Stale Content When Switching Tabs", desc: "Switching between Uploads, Analytics, History and the other tabs no longer leaves the previous view on screen for a moment, such as content appearing at the bottom before the new view settles. The views now transition in the same space." }
           ]
         },
         {
@@ -4602,10 +4614,24 @@
           setTimeout(() => (migrationToast = ""), 4000);
         }
       }).catch(() => {});
+    let lastHealthCheck = 0;
+    let lastSweepAt = 0;
     const statusInterval = setInterval(() => {
-      checkDpsReportStatus();
-      checkBackupDpsStatus();
-      checkWingmanStatus();
+      const tickAt = Date.now();
+      const busy =
+        dpsQueue.length > 0 ||
+        wingmanQueue.length > 0 ||
+        onHoldCount > 0 ||
+        failedWingmanCount > 0;
+      const intervalMs = busy ? 20000 : 60000;
+      if (tickAt - lastHealthCheck >= intervalMs) {
+        lastHealthCheck = tickAt;
+        checkDpsReportStatus();
+        checkBackupDpsStatus();
+        checkWingmanStatus();
+      }
+      if (tickAt - lastSweepAt < intervalMs) return;
+      lastSweepAt = tickAt;
       const pendingOnHold = allHistory.filter((h) => h.status === "On Hold" && !dpsQueue.includes(h.file_path));
       for (const h of pendingOnHold) enqueueDpsRetry(h.file_path);
       if (dpsQueue.length > 0) processDpsQueue();
@@ -4652,8 +4678,8 @@
     // above the History feed while dps.report is re-checked, then auto-hides.
 
     void (async () => {
-      await loadConfig();
-      try { await getCurrentWindow().show(); } catch {}
+          await loadConfig(true);
+          try { await getCurrentWindow().show(); } catch {}
       // the installed version (not a hard-coded string). This makes the modal
 
       try {
@@ -4851,15 +4877,52 @@
       // Live upload-queue snapshot from Rust (queued + active logs).
       unlistenQueue = await listen<{ paused: boolean; items: QueueEntry[] }>("queue-status", (event) => {
         const newItems = event.payload.items ?? [];
-        if (newItems.length > uploadQueue.length) {
-          const added = newItems.length - uploadQueue.length;
-          queuedToastCount += added;
+        const prevByPath = new Map(uploadQueue.map((q) => [q.file_path, q.state]));
+
+        let queuedAdded = 0;
+        let skippedAdded = 0;
+        const skippedNames: string[] = [];
+        const queuedPaths: string[] = [];
+        for (const item of newItems) {
+          const oldState = prevByPath.get(item.file_path);
+          const wasLive = oldState === "queued" || oldState === "active";
+          const wasSkipped = oldState === "skipped";
+          if (item.state === "skipped" && !wasSkipped) {
+            skippedAdded++;
+            skippedNames.push(item.file_name);
+            pendingQueuedPaths.delete(item.file_path);
+          } else if ((item.state === "queued" || item.state === "active") && !wasLive && !wasSkipped) {
+            queuedAdded++;
+            queuedPaths.push(item.file_path);
+          }
+        }
+
+        if (queuedAdded > 0 || skippedAdded > 0) {
+          for (const path of queuedPaths) pendingQueuedPaths.add(path);
+          pendingSkipped += skippedAdded;
+          if (skippedNames.length > 0) pendingSkippedNames.push(...skippedNames);
           if (queueToastTimer) clearTimeout(queueToastTimer);
           queueToastTimer = setTimeout(() => {
-            showToast(`Queued ${queuedToastCount} log${queuedToastCount > 1 ? "s" : ""}`, "success");
-            queuedToastCount = 0;
+            const parts: string[] = [];
+            if (pendingQueuedPaths.size > 0) {
+              parts.push(`Queued ${pendingQueuedPaths.size} log${pendingQueuedPaths.size === 1 ? "" : "s"}`);
+            }
+            if (pendingSkipped > 0) {
+              const name = pendingSkippedNames[0];
+              const msg = pendingSkipped === 1
+                ? (name && name.length <= 60
+                  ? `Skipped: ${name} — already in this app's history`
+                  : "Skipped 1 log — already in this app's history")
+                : `Skipped ${pendingSkipped} logs — already in this app's history`;
+              parts.push(msg);
+            }
+            showToast(parts.join(" · "), pendingSkipped > 0 ? "default" : "success");
+            pendingQueuedPaths.clear();
+            pendingSkipped = 0;
+            pendingSkippedNames = [];
           }, 500);
         }
+
         uploadQueue = newItems;
         uploadPaused = event.payload.paused ?? false;
       });
@@ -5433,6 +5496,11 @@
     );
   }
 
+  // Minimum gap between recovery cascades so a flapping connection can't
+  // re-trigger sweeps/retries in a loop. Set whenever a recovery actually fires.
+  const RECOVERY_COOLDOWN_MS = 60000;
+  let lastRecoveryAt = 0;
+
   async function checkDpsReportStatus() {
     const prev = dpsReportStatus;
     try {
@@ -5451,6 +5519,8 @@
     const wasDown = prev === "offline" || prev === "outage_dps" || prev === "unknown";
     const nowUp = dpsReportStatus === "online";
     if (wasDown && nowUp) {
+      if (Date.now() - lastRecoveryAt < RECOVERY_COOLDOWN_MS) return;
+      lastRecoveryAt = Date.now();
       const jitter = Math.floor(Math.random() * 15000);
       setTimeout(() => {
         invoke("sweep_dps_processing").catch((e) =>
@@ -5487,7 +5557,10 @@
     // (status begins "unknown"), where pre-existing failed logs would otherwise
     // never auto-retry because there was no live offline→online transition.
     if ((prev === "offline" || prev === "unknown") && wingmanStatus === "online") {
-      enqueueAllFailedOnRecovery();
+      if (Date.now() - lastRecoveryAt >= RECOVERY_COOLDOWN_MS) {
+        lastRecoveryAt = Date.now();
+        enqueueAllFailedOnRecovery();
+      }
     } else if (wingmanStatus === "online") {
       // Woke already-online: if a queue was paused, resume draining.
       processWingmanQueue();
@@ -5855,7 +5928,7 @@ async function testWebhook(wh: any) {
     }
   }
 
-  async function loadConfig() {
+  async function loadConfig(silentHydrate = false) {
     try {
       const config: any = await invoke("get_config");
       logs_directory = config.logs_directory;
@@ -5918,6 +5991,13 @@ async function testWebhook(wh: any) {
       }));
 
       gw2_accounts = config.gw2_accounts ?? [];
+      if (silentHydrate) {
+        // Hydration writes many settings that are already on disk, so swallow
+        // the autosave run that configLoaded triggers instead of marking the
+        // settings dirty and rewriting the config on every launch.
+        suppressDirty = true;
+        suppressDirtyToast = true;
+      }
       configLoaded = true;
       refreshCacheSize();
       // Daily rolling backup of history.db (keeps last 7).
@@ -7607,8 +7687,9 @@ async function testWebhook(wh: any) {
         <button type="button" onclick={dismissEiNotice} aria-label="Understood" style="background:rgba(245,158,11,0.25); border:1px solid rgba(245,158,11,0.5); color:#fbbf24; font-size:12px; font-weight:600; padding:4px 10px; border-radius:6px; cursor:pointer; white-space:nowrap;">Understood</button>
       </div>
     {/if}
+    <div class="view-stage">
     {#if activeTab === "feed"}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <div class="feed-header-row">
         <div>
           <h2 class="feed-title">Uploads Feed</h2>
@@ -8010,15 +8091,15 @@ async function testWebhook(wh: any) {
       </div>
       </div>
     {:else if activeTab === "analytics"}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <AnalyticsDashboard logs={allHistory} onRefreshHistory={loadFullHistory} isLoading={isHistoryLoading} />
       </div>
     {:else if activeTab === "external"}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <ExternalTab onCheckStats={openExternalStats} onToast={showToast} bossIcon={getBossIcon} />
       </div>
     {:else if activeTab === "tracker"}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <ApiTracker accounts={gw2_accounts} onSaveAccounts={(val) => { gw2_accounts = val; }} uploadedLogs={allHistory} />
       </div>
     {:else if activeTab === "history"}
@@ -8036,7 +8117,7 @@ async function testWebhook(wh: any) {
           </button>
         </div>
       {/if}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
 
 
 <!-- repair badge UI removed -->
@@ -8051,8 +8132,8 @@ async function testWebhook(wh: any) {
           professions={PROFESSION_OPTIONS}
           professionGroups={PROFESSION_GROUPS}
           showCounts={true}
-          resultCount={pagedHistory.length}
-          totalCount={allHistory.length}
+                    resultCount={historyFilteredTotal}
+                    totalCount={allHistory.length}
         />
         <div>
           <button class="action-btn btn-delete" onclick={() => copyAllLinks(filteredHistory)} title="Copy every uploaded link in history">
@@ -8157,11 +8238,11 @@ async function testWebhook(wh: any) {
     {:else if SHOW_SQUAD_PLANNER && activeTab === "squad"}
       <PlannerTab prefersReducedMotion={prefersReducedMotion} />
     {:else if activeTab === "tracker"}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <AnalyticsDashboard logs={allHistory} onRefreshHistory={loadFullHistory} isLoading={isHistoryLoading} />
       </div>
     {:else if activeTab === "settings"}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <div class="page-header">
         <h1>Configuration</h1>
         <p>Manage watch folder, tokens, and integrations</p>
@@ -8904,7 +8985,7 @@ async function testWebhook(wh: any) {
               <button class="cache-export-btn" style="padding: 8px 16px;" onclick={async () => { try { const p = await invoke<string>("export_config"); saveMessage = `Exported to ${p}`; setTimeout(() => { saveMessage = ""; }, 4000); } catch (e: any) { if (!String(e).includes("cancelled")) saveMessage = `Export failed: ${e}`; } }}>
                   <i class="fa-solid fa-file-export" style="margin-right: 4px;"></i> Export Settings
               </button>
-              <button class="cache-export-btn" style="padding: 8px 16px;" onclick={async () => { try { await invoke("import_config"); await loadConfig(); saveMessage = "Settings imported!"; setTimeout(() => { saveMessage = ""; }, 4000); } catch (e: any) { if (!String(e).includes("cancelled")) saveMessage = `Import failed: ${e}`; } }}>
+              <button class="cache-export-btn" style="padding: 8px 16px;" onclick={async () => { try { await invoke("import_config"); await loadConfig(true); saveMessage = "Settings imported!"; setTimeout(() => { saveMessage = ""; }, 4000); } catch (e: any) { if (!String(e).includes("cancelled")) saveMessage = `Import failed: ${e}`; } }}>
                   <i class="fa-solid fa-file-import" style="margin-right: 4px;"></i> Import Settings
               </button>
               <button class="cache-export-btn" style="padding: 8px 16px;" onclick={async () => { try { await invoke("open_settings_folder"); } catch (e: any) { saveMessage = `Couldn't open folder: ${e}`; } }}>
@@ -9013,7 +9094,7 @@ async function testWebhook(wh: any) {
       </div>
       </div>
     {:else if activeTab === "folders"}
-      <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+      <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
         <div class="folders-view">
         <div class="feed-header-row" style="margin-bottom: 16px;">
           <div>
@@ -9066,7 +9147,7 @@ async function testWebhook(wh: any) {
     {:else if activeTab === "session"}
       {@const activeSession = sessions.find(s => s.id === activeSessionId)}
       {#if activeSession}
-        <div style="display: flex; flex-direction: column; gap: inherit; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
+        <div class="view-panel" style="display: flex; flex-direction: column; gap: 20px; height: 100%; overflow-y: auto;" in:fly={{ y: 6, duration: prefersReducedMotion ? 0 : 200 }} out:fade={{ duration: prefersReducedMotion ? 0 : 150 }}>
           <div class="feed-header-row" style="margin-bottom: 8px;">
           <div>
             <h2 class="feed-title" style="display: flex; align-items: center; gap: 8px;">
@@ -9208,6 +9289,7 @@ async function testWebhook(wh: any) {
       </div>
       {/if}
     {/if}
+    </div>
   </section>
   <!-- ─── Bottom API Health Status Bar ─── -->
   <footer class="app-status-bar">
@@ -9303,7 +9385,12 @@ async function testWebhook(wh: any) {
               {#each uploadQueue as q (q.file_path)}
                 <div class="queue-row queue-{q.state}" transition:fly={{ x: -8, duration: prefersReducedMotion ? 0 : 150 }}>
                   <i class="fa-solid {q.state === 'active' ? 'fa-spinner fa-spin' : q.state === 'done' ? 'fa-check' : q.state === 'skipped' ? 'fa-ban' : 'fa-clock'} queue-row-icon"></i>
-                  <span class="queue-row-name" title={q.state === 'skipped' ? 'Already in History — no re-upload needed' : q.file_name}>{q.file_name}</span>
+                  <div class="queue-row-main">
+                    <span class="queue-row-name" title={q.state === 'skipped' ? "Already in this app's history — no re-upload needed" : q.file_name}>{q.file_name}</span>
+                    {#if q.state === 'skipped'}
+                      <span class="queue-row-reason">Already in this app's history</span>
+                    {/if}
+                  </div>
                   <span class="queue-row-state">{q.state === 'active' ? 'Uploading' : q.state === 'done' ? 'Done' : q.state === 'skipped' ? 'Skipped' : 'Queued'}</span>
                   {#if q.state !== 'done' && q.state !== 'skipped'}
                     <button class="queue-row-cancel" style="border: none; background: transparent; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0 4px;" onclick={() => invoke('cancel_upload', { filePath: q.file_path })} title="Cancel">✕</button>
@@ -10298,10 +10385,24 @@ async function testWebhook(wh: any) {
   .queue-skipped .queue-row-icon { color: #f59e0b; }
   .queue-skipped .queue-row-name { color: var(--text-muted, #94a3b8); }
   .queue-row-name {
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     color: var(--text, #e2e8f0);
+  }
+  .queue-row-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .queue-row-reason {
+    font-size: 10px;
+    color: #f59e0b;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .queue-row-state { font-size: 10px; color: var(--text-muted, #94a3b8); font-weight: 600; }
   .queue-drawer-pause {
