@@ -6483,8 +6483,8 @@ pub async fn get_history_db_stats(app: AppHandle) -> Result<(u64, u64, usize), S
                 .query_row("PRAGMA freelist_count", [], |r| r.get(0))
                 .unwrap_or(0);
             let count: usize = conn
-                .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
-                .unwrap_or(0);
+                            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get::<_, i64>(0))
+                            .unwrap_or(0) as usize;
             (freelist * page_size, count)
         }
         Err(_) => (0, crate::config::load_history(&app).len()),
