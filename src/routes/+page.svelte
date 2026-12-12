@@ -14,12 +14,14 @@
   import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
   import FilterBar from "./FilterBar.svelte";
   import StatsModal from "./StatsModal.svelte";
+  import LogFormatterModal from "./LogFormatterModal.svelte";
   import ExternalTab from "./ExternalTab.svelte";
   import AnalyticsDashboard from "./AnalyticsDashboard.svelte";
   import ApiTracker from "./ApiTracker.svelte";
   import PlannerTab from "./PlannerTab.svelte";
   import { PROFESSIONS, ELITE_SPEC_ICONS, SPEC_CORE, PROFESSION_GROUPS } from "../lib/professionData";
   import { APP_FONTS, DEFAULT_FONT_ID, fontStack, ensureGoogleFontsLink } from "../lib/fonts";
+  import type { FormatterContext } from "../lib/logFormatter";
   import "../app.css";
 
   // Load the webfonts as soon as the UI starts, independent of config load.
@@ -2090,7 +2092,6 @@
   let showAllUploads = $state(false);
   let wasResolving = $state<Set<string>>(new Set());
   let copyFeedback = $state("");
-  let formatterCopyFeedback = $state(false);
   let isOnline = $state(true);
   let uploads = $state<UploadRecord[]>([]);
   // Hard cap on in-memory Feed entries so the array can't grow unbounded
@@ -2880,170 +2881,6 @@
     return { name: wp.name ?? wp.key ?? "Unknown", order: wp.order ?? 0, key: wp.key ?? "unknown" };
   }
 
-  async function copyToDiscord() {
-    const selected = filteredUploads.filter(l => selectedLogs.has(l.file_path));
-    if (selected.length === 0) return;
-
-    const lines: string[] = [];
-    let lastExpansion = "";
-
-    // Group raid logs by wing, preserve wing + boss order
-    const raidSelected = selected.filter(l => getEncounterType(l.boss_name, l.num_players, l.is_convergence) === "raid");
-    const nonRaidSelected = selected.filter(l => getEncounterType(l.boss_name, l.num_players, l.is_convergence) !== "raid");
-
-    // Build wing → boss → logs map (only for selected)
-    const wingMap = new Map<number, Map<string, UploadRecord[]>>();
-    for (const log of raidSelected) {
-      const c = clean(log.boss_name);
-      const wingIdx = BOSS_TO_WING[c] ?? -1;
-      if (!wingMap.has(wingIdx)) wingMap.set(wingIdx, new Map());
-      const bm = wingMap.get(wingIdx)!;
-      if (!bm.has(c)) bm.set(c, []);
-      bm.get(c)!.push(log);
-    }
-
-    // Emit wings in order
-    for (let wi = 0; wi < WINGS.length; wi++) {
-      if (!wingMap.has(wi)) continue;
-      const bossMap = wingMap.get(wi)!;
-      
-      const expName = getExpansionNameForWing(wi);
-      if (expName && expName !== lastExpansion) {
-        if (lines.length > 0) lines.push("");
-        lines.push(`# **${expName}**`);
-        lines.push("");
-        lastExpansion = expName;
-      }
-      
-      const formattedWing = WINGS[wi].name.replace("·", "-");
-      lines.push(`**Raid ${formattedWing}**`);
-      lines.push("");
-
-      for (const bossKey of WINGS[wi].bosses) {
-        if (!bossMap.has(bossKey)) continue;
-        const bosslogs = [...bossMap.get(bossKey)!].sort((a, b) => {
-          const aSuccess = a.success === true;
-          const bSuccess = b.success === true;
-          if (aSuccess && !bSuccess) return 1;
-          if (!aSuccess && bSuccess) return -1;
-          return 0;
-        });
-        
-        lines.push(`__**${getDiscordBossName(bosslogs[0].boss_name, bosslogs[0].num_players)}**__`);
-        for (const l of bosslogs) {
-          if (l.url) {
-            if (l.success === true) {
-              lines.push(`> **Kill Log** → ${l.url}`);
-            } else {
-              lines.push(`> ${l.url}`);
-            }
-          }
-        }
-      }
-      lines.push("");
-    }
-
-    // Non-raid: group by category and expansion
-    // (Dragonvoid logs are intercepted above into the wipe-tally block)
-    const dragonvoidSelected = nonRaidSelected.filter((l) => dragonvoidWipePoint(l) !== null);
-    const otherNonRaidSelected = nonRaidSelected.filter((l) => dragonvoidWipePoint(l) === null);
-    if (otherNonRaidSelected.length > 0) {
-      const nonRaidMap = new Map<string, Map<string, Map<string, UploadRecord[]>>>();
-      for (const log of otherNonRaidSelected) {
-        const { exp, cat } = getNonRaidCategory(log.boss_name ?? "", log.is_convergence, log.is_cm);
-        if (!nonRaidMap.has(exp)) nonRaidMap.set(exp, new Map());
-        const catMap = nonRaidMap.get(exp)!;
-        if (!catMap.has(cat)) catMap.set(cat, new Map());
-        const bossMap = catMap.get(cat)!;
-        const bKey = log.boss_name ?? "Unknown";
-        if (!bossMap.has(bKey)) bossMap.set(bKey, []);
-        bossMap.get(bKey)!.push(log);
-      }
-      
-      for (const [exp, catMap] of nonRaidMap) {
-        if (exp !== lastExpansion) {
-          if (lines.length > 0) lines.push("");
-          lines.push(`# **${exp}**`);
-          lines.push("");
-          lastExpansion = exp;
-        }
-        for (const [cat, bossMap] of catMap) {
-          lines.push(`**${cat}**`);
-          lines.push("");
-          for (const [bossName, logs] of bossMap) {
-            lines.push(`__**${getDiscordBossName(bossName, logs[0].num_players)}**__`);
-            const sortedLogs = [...logs].sort((a, b) => {
-              const aSuccess = a.success === true;
-              const bSuccess = b.success === true;
-              if (aSuccess && !bSuccess) return 1;
-              if (!aSuccess && bSuccess) return -1;
-              return 0;
-            });
-            for (const l of sortedLogs) {
-              if (l.url) {
-                if (l.success === true) {
-                  lines.push(`> **Kill Log** → ${l.url}`);
-                } else {
-                  lines.push(`> ${l.url}`);
-                }
-              }
-            }
-          }
-          lines.push("");
-        }
-      }
-    }
-
-    // ── Harvest Temple (The Dragonvoid) wipe-tally ──────────────────────
-    // Group every selected Dragonvoid attempt by the phase where it ended, then
-    // emit `**{phase}** ({count})` followed by one bullet per log URL, ordered
-    // by fight progression (kills sort last under Soo-Won ✅).
-    if (dragonvoidSelected.length > 0) {
-      if (lines.length > 0) lines.push("");
-      lines.push(`# **End of Dragons Strikes**`);
-      lines.push("");
-      lines.push("**Harvest Temple**");
-      lines.push("__**The Dragonvoid**__");
-      lines.push("");
-
-      const byWipe = new Map<string, { label: string; order: number; logs: UploadRecord[] }>();
-      for (const log of dragonvoidSelected) {
-        const wp = dragonvoidWipePoint(log)!;
-        const key = wp.key;
-        if (!byWipe.has(key)) byWipe.set(key, { label: wp.name, order: wp.order, logs: [] });
-        byWipe.get(key)!.logs.push(log);
-      }
-
-      const groups = [...byWipe.values()].sort((a, b) => b.order - a.order);
-      for (const g of groups) {
-        const count = g.logs.length;
-        const label = g.order >= 9999 ? `${g.label} ✅` : g.label;
-        lines.push(`**${label}** (${count})`);
-        for (const l of g.logs) {
-          if (l.url) lines.push(`- ${l.url}`);
-        }
-        lines.push("");
-      }
-    }
-
-    let text = "";
-    if (showFormatterPanel) {
-      text = editableFormattedText;
-    } else {
-      text = lines.join("\n").trim();
-    }
-
-    try {
-      await navigator.clipboard.writeText(text);
-      copyFeedback = `✓ Copied ${selectedLogs.size} log${selectedLogs.size > 1 ? "s" : ""} to clipboard!`;
-      setTimeout(() => { copyFeedback = ""; }, 3000);
-    } catch {
-      copyFeedback = "⚠ Failed to copy to clipboard.";
-      setTimeout(() => { copyFeedback = ""; }, 3000);
-    }
-  }
-
-  // ─── Feed Grouping ───────────────────────────────────────────────────
   // Returns structured list for rendering: wing buckets for raids, boss-groups for others
   interface WingGroup { kind: "wing"; wingIdx: number; wingName: string; bossBuckets: { bossKey: string; bossName: string; logs: UploadRecord[] }[] }
   interface BossGroup { kind: "group"; bossName: string; bossBuckets: { bossKey: string; bossName: string; logs: UploadRecord[] }[]; logs: UploadRecord[] }
@@ -4338,49 +4175,6 @@
   let visibleUploads = $derived(showAllUploads ? uploadingLogs : uploadingLogs.slice(0, 2));
   let hiddenUploadCount = $derived(uploadingLogs.length > 2 ? uploadingLogs.length - 2 : 0);
 
-  // ─── Formatter State ─────────────────────────────────────────────────
-  let editableFormattedText = $state("");
-  let formatterIncludeResults = $state(true);
-  let formatterIncludeConvTime = $state(true);
-  let formatterIncludeBossTime = $state(false);
-  let formatterIncludeDates = $state(false);
-  let formatterIncludeSpecs = $state(false);
-  let formatterIncludeBestPull = $state(false);
-  let customFormatterHeader = $state("");
-
-  // Formatter preview: uses manual edit text when available, otherwise auto-syncs
-  // with computed formattedText
-  let manualEdit = $state<string | null>(null);
-  let formatterKey = $state(0);
-
-  // Sync checkboxes: bump formatterKey to force re-render
-  // Note: we do NOT reset manualEdit here — manual edits persist across option toggles
-  // User can click "Reset Edits" to re-sync with computed text
-
-  // Discord caps plain-text messages at 2000 chars; pasting more makes Discord
-  // Desktop offer to send the overflow as an uploaded .txt file instead of inline.
-  const DISCORD_CHAR_LIMIT = 2000;
-  let liveFormattedText = $derived.by(() => manualEdit ?? formattedText);
-  let formatterDirty = $derived(manualEdit !== null);
-  let formatterCharCount = $derived(liveFormattedText.length);
-  let formatterOverLimit = $derived(formatterCharCount > DISCORD_CHAR_LIMIT);
-
-  // True only when at least one selected log is a Convergence encounter,
-  // so the "Total Convergence Time" toggle only appears when relevant.
-  let hasConvergenceSelected = $derived.by(() => {
-    const known = new Map<string, UploadRecord>();
-    for (const l of uploads) known.set(l.file_path, l);
-    for (const l of historyLogs) known.set(l.file_path, l);
-    for (const s of sessions) {
-      for (const l of s.logs ?? []) known.set(l.file_path, l);
-      for (const sf of s.subfolders ?? []) for (const l of sf.logs ?? []) known.set(l.file_path, l);
-    }
-    for (const path of selectedLogs) {
-      const l = known.get(path);
-      if (l && l.is_convergence === true) return true;
-    }
-    return false;
-  });
 
   // ─── Modal/Troubleshoot State ─────────────────────────────────────────
   let showTroubleshoot = $state<Record<string, boolean>>({});
@@ -4493,17 +4287,7 @@
     });
   }
 
-  function copyFormatterTextToClipboard() {
-    const text = liveFormattedText;
-    navigator.clipboard.writeText(text).then(() => {
-      formatterCopyFeedback = true;
-      setTimeout(() => { formatterCopyFeedback = false; }, 1000);
-    });
-  }
 
-  function resetFormatterText() {
-    manualEdit = null;
-  }
 
   function handleDocumentClick(event: MouseEvent) {
     const target = event.target as HTMLElement;
@@ -5087,395 +4871,41 @@
   $effect(() => {
     if (selectedLogs.size === 0) showFormatterPanel = false;
   });
-  // Computed preview text compiled in real-time
-  let formattedText = $derived.by(() => {
+  // Formatter composer context and the selected-log list the modal consumes.
+  const formatterContext = $derived({
+    wings: WINGS,
+    bossToWing: BOSS_TO_WING,
+    clean,
+    getEncounterType,
+    getExpansionNameForWing,
+    getDiscordBossName,
+    getEliteSpecName,
+    vlRankLabel,
+    shouldShowHpLeft,
+    getNonRaidCategory,
+    strikeInstanceFor,
+    strikeBossName: getStrikeBossName,
+    formatDuration,
+    dragonvoidWipePoint,
+  });
+
+  // Selected logs resolved from every source the feed can show, for the composer.
+  let selectedLogsList = $derived.by(() => {
     const allKnownLogsMap = new Map();
-    for (const log of uploads) {
-      allKnownLogsMap.set(log.file_path, log);
-    }
-    for (const log of allHistory) {
-      allKnownLogsMap.set(log.file_path, log);
-    }
+    for (const log of uploads) allKnownLogsMap.set(log.file_path, log);
+    for (const log of allHistory) allKnownLogsMap.set(log.file_path, log);
     for (const s of sessions) {
-      for (const log of s.logs ?? []) {
-        allKnownLogsMap.set(log.file_path, log);
-      }
-      for (const sf of s.subfolders ?? []) {
-        for (const log of sf.logs ?? []) {
-          allKnownLogsMap.set(log.file_path, log);
-        }
-      }
+      for (const log of s.logs ?? []) allKnownLogsMap.set(log.file_path, log);
+      for (const sf of s.subfolders ?? []) for (const log of sf.logs ?? []) allKnownLogsMap.set(log.file_path, log);
     }
-    for (const log of filteredUploads) {
-      allKnownLogsMap.set(log.file_path, log);
-    }
+    for (const log of filteredUploads) allKnownLogsMap.set(log.file_path, log);
 
     const selected: UploadRecord[] = [];
     for (const path of selectedLogs) {
       const found = allKnownLogsMap.get(path);
-      if (found) {
-        selected.push(found);
-      }
+      if (found) selected.push(found);
     }
-    if (selected.length === 0) return "No logs selected. Check some logs in the feed to begin!";
-
-    const lines: string[] = [];
-    if (customFormatterHeader.trim()) {
-      lines.push(customFormatterHeader.trim());
-      lines.push("");
-    }
-
-    let lastExpansion = "";
-
-    // Group raid logs by wing, preserve wing + boss order
-    const raidSelected = selected.filter(l => getEncounterType(l.boss_name, l.num_players, l.is_convergence) === "raid");
-    const nonRaidSelected = selected.filter(l => getEncounterType(l.boss_name, l.num_players, l.is_convergence) !== "raid");
-
-    // (Dragonvoid logs are intercepted below into the wipe-tally block)
-    const dragonvoidSelected = nonRaidSelected.filter((l) => dragonvoidWipePoint(l) !== null);
-    const otherNonRaidSelected = nonRaidSelected.filter((l) => dragonvoidWipePoint(l) === null);
-
-    const wingMap = new Map<number, Map<string, UploadRecord[]>>();
-    for (const log of raidSelected) {
-      const c = clean(log.boss_name);
-      const wingIdx = BOSS_TO_WING[c] ?? -1;
-      if (!wingMap.has(wingIdx)) wingMap.set(wingIdx, new Map());
-      const bm = wingMap.get(wingIdx)!;
-      if (!bm.has(c)) bm.set(c, []);
-      bm.get(c)!.push(log);
-    }
-
-    for (let wi = 0; wi < WINGS.length; wi++) {
-      if (!wingMap.has(wi)) continue;
-      const bossMap = wingMap.get(wi)!;
-      
-      const expName = getExpansionNameForWing(wi);
-      if (expName && expName !== lastExpansion) {
-        if (lines.length > 0) lines.push("");
-        lines.push(`# **${expName}**`);
-        lines.push("");
-        lastExpansion = expName;
-      }
-      
-      const formattedWing = WINGS[wi].name.replace("·", "-");
-      lines.push(`**Raid ${formattedWing}**`);
-      lines.push("");
-
-      for (const bossKey of WINGS[wi].bosses) {
-        if (!bossMap.has(bossKey)) continue;
-        const bosslogs = [...bossMap.get(bossKey)!].sort((a, b) => {
-          const aSuccess = a.success === true;
-          const bSuccess = b.success === true;
-          if (aSuccess && !bSuccess) return 1;
-          if (!aSuccess && bSuccess) return -1;
-          return 0;
-        });
-        
-        let bossHeader = `__**${getDiscordBossName(bosslogs[0].boss_name, bosslogs[0].num_players)}**__`;
-        
-        // Add Specs list or count if selected
-        if (formatterIncludeSpecs && bosslogs[0].players) {
-          const specCount: { [key: string]: number } = {};
-          for (const p of bosslogs[0].players) {
-            const specName = getEliteSpecName(p.elite_spec, p.profession);
-            specCount[specName] = (specCount[specName] || 0) + 1;
-          }
-          const specStr = Object.entries(specCount)
-            .map(([sName, count]) => `${count}x ${sName}`)
-            .join(", ");
-          if (specStr) bossHeader += ` (${specStr})`;
-        }
-        
-        lines.push(bossHeader);
-        // Determine the best-pull (lowest HP left) log up front so it can be moved
-        // to the end instead of duplicated when the toggle is on.
-        let best: { hp: number; url: string } | null = null;
-        if (formatterIncludeBestPull) {
-          // For Ura logs with AHR (health regeneration), prefer AHR logs for Best Pull
-          const isUra = bosslogs.some(l => {
-            const n = (l.boss_name ?? "").toLowerCase();
-            return n.includes("ura") && (n.includes("steamshrieker") || n === "ura" || n.includes("godscream"));
-          });
-          const ahrLogs = isUra ? bosslogs.filter(l => l.ura_health_regen === "AHR") : [];
-          const candidates = ahrLogs.length > 0 ? ahrLogs : bosslogs;
-          for (const l of candidates) {
-            if (l.url && typeof l.boss_hp_left === "number" && (best === null || l.boss_hp_left < best.hp)) {
-              best = { hp: l.boss_hp_left, url: l.url };
-            }
-          }
-        }
-        for (const l of bosslogs) {
-          // Skip the best-pull log here; it's surfaced once at the end.
-          if (best && l.url === best.url) continue;
-          if (l.url) {
-            const vl = vlRankLabel(l.boss_name, l.vl_rank);
-            let logLine = `> `;
-            if (vl) logLine += `**${vl}** — `;
-            if (l.success === true) {
-              logLine += `**Kill Log** → ${l.url}`;
-            } else {
-              logLine += `${l.url}`;
-            }
-            
-            const metaParts: string[] = [];
-            if (formatterIncludeResults) {
-              if (l.success === true) {
-                metaParts.push("Victory");
-              } else if (l.boss_hp_left !== undefined && l.boss_hp_left !== null && shouldShowHpLeft(l)) {
-                metaParts.push(`Failed - ${l.boss_hp_left.toFixed(2)}% left${l.ura_health_regen === "AHR" ? " AHR" : ""}`);
-              } else {
-                metaParts.push("Failed");
-              }
-            }
-            if (formatterIncludeBossTime && l.duration) {
-              // Non-convergence logs: duration is the boss/encounter time.
-              // Convergences: only show boss time when boss_duration was actually fetched
-              // (from EI). If unavailable, omit it rather than falling back to the total
-              // convergence time, which would duplicate "Total Convergence Time".
-              if (l.is_convergence) {
-                if (l.boss_duration != null) metaParts.push(formatDuration(l.boss_duration));
-              } else {
-                metaParts.push(formatDuration(l.duration));
-              }
-            }
-            if (formatterIncludeDates && l.timestamp) {
-              metaParts.push(l.timestamp.split(" ")[0]);
-            }
-            
-            if (metaParts.length > 0) {
-              logLine += ` *(${metaParts.join(" | ")})*`;
-            }
-            lines.push(logLine);
-          }
-        }
-        if (best) {
-          const bestLog = bosslogs.find((l) => l.url === best!.url);
-          const vl = vlRankLabel(bestLog?.boss_name, bestLog?.vl_rank);
-          let bestLine = `> **Best Pull →** `;
-          if (vl) bestLine += `**${vl}** — `;
-          bestLine += best.url;
-          const metaParts: string[] = [];
-          if (formatterIncludeResults) {
-            if (bestLog?.success === true) {
-              metaParts.push("Victory");
-            } else if (bestLog?.boss_hp_left !== undefined && bestLog?.boss_hp_left !== null) {
-              metaParts.push(`Failed - ${bestLog.boss_hp_left.toFixed(2)}% left${bestLog.ura_health_regen === "AHR" ? " AHR" : ""}`);
-            } else {
-              metaParts.push("Failed");
-            }
-          }
-          if (formatterIncludeBossTime && bestLog?.duration) {
-            if (bestLog.is_convergence) {
-              if (bestLog.boss_duration != null) metaParts.push(formatDuration(bestLog.boss_duration));
-            } else {
-              metaParts.push(formatDuration(bestLog.duration));
-            }
-          }
-          if (formatterIncludeDates && bestLog?.timestamp) {
-            metaParts.push(bestLog.timestamp.split(" ")[0]);
-          }
-          if (metaParts.length > 0) {
-            bestLine += ` *(${metaParts.join(" | ")})*`;
-          }
-          lines.push(bestLine);
-        }
-      }
-      const wingAllLogs = [...bossMap.values()].flat();
-      const wingConvTotal = wingAllLogs.filter(l => l.is_convergence).reduce((s, l) => s + (l.duration ?? 0), 0);
-      if (formatterIncludeConvTime && wingConvTotal > 0) {
-        lines.push(`> **Total Convergence Time:** ${formatDuration(wingConvTotal)}`);
-      }
-      lines.push("");
-    }
-
-    if (otherNonRaidSelected.length > 0) {
-      const nonRaidMap = new Map<string, Map<string, Map<string, UploadRecord[]>>>();
-      for (const log of otherNonRaidSelected) {
-        const { exp, cat } = getNonRaidCategory(log.boss_name ?? "", log.is_convergence, log.is_cm);
-        if (!nonRaidMap.has(exp)) nonRaidMap.set(exp, new Map());
-        const catMap = nonRaidMap.get(exp)!;
-        if (!catMap.has(cat)) catMap.set(cat, new Map());
-        const bossMap = catMap.get(cat)!;
-        const bKey = log.boss_name ?? "Unknown";
-        if (!bossMap.has(bKey)) bossMap.set(bKey, []);
-        bossMap.get(bKey)!.push(log);
-      }
-      
-      for (const [exp, catMap] of nonRaidMap) {
-        if (exp !== lastExpansion) {
-          if (lines.length > 0) lines.push("");
-          lines.push(`# **${exp}**`);
-          lines.push("");
-          lastExpansion = exp;
-        }
-        for (const [cat, bossMap] of catMap) {
-          if (cat !== exp) {
-            lines.push(`**${cat}**`);
-            lines.push("");
-          }
-          for (const [bossName, logs] of bossMap) {
-            const si = strikeInstanceFor(bossName);
-            const bossKey = (bossName ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-            const regBoss = si ? (STRIKE_REGISTRY[bossKey]?.boss ?? null) : null;
-            let bossHeader = `__**${regBoss ?? getDiscordBossName(bossName, logs[0].num_players)}**__`;
-            if (formatterIncludeSpecs && logs[0].players) {
-              const specCount: { [key: string]: number } = {};
-              for (const p of logs[0].players) {
-                const specName = getEliteSpecName(p.elite_spec, p.profession);
-                specCount[specName] = (specCount[specName] || 0) + 1;
-              }
-              const specStr = Object.entries(specCount)
-                .map(([sName, count]) => `${count}x ${sName}`)
-                .join(", ");
-              if (specStr) bossHeader += ` (${specStr})`;
-            }
-            // Strikes: prepend the instance (strike) name so the header is 3-tier:
-            // Expansion (#, emitted by the exp loop) / Instance / Boss.
-            if (si) lines.push(`**${si}**`);
-            lines.push(bossHeader);
-            const sortedLogs = [...logs].sort((a, b) => {
-              const aSuccess = a.success === true;
-              const bSuccess = b.success === true;
-              if (aSuccess && !bSuccess) return 1;
-              if (!aSuccess && bSuccess) return -1;
-              return 0;
-            });
-            // Determine the best-pull (lowest HP left) log up front so it can be moved
-            // to the end instead of duplicated when the toggle is on.
-            let best: { hp: number; url: string } | null = null;
-            if (formatterIncludeBestPull) {
-              // For Ura logs with AHR (health regeneration), prefer AHR logs for Best Pull
-              const isUra = sortedLogs.some(l => {
-                const n = (l.boss_name ?? "").toLowerCase();
-                return n.includes("ura") && (n.includes("steamshrieker") || n === "ura" || n.includes("godscream"));
-              });
-              const ahrLogs = isUra ? sortedLogs.filter(l => l.ura_health_regen === "AHR") : [];
-              const candidates = ahrLogs.length > 0 ? ahrLogs : sortedLogs;
-              for (const l of candidates) {
-                if (l.url && typeof l.boss_hp_left === "number" && (best === null || l.boss_hp_left < best.hp)) {
-                  best = { hp: l.boss_hp_left, url: l.url };
-                }
-              }
-            }
-            for (const l of sortedLogs) {
-              // Skip the best-pull log here; it's surfaced once at the end.
-              if (best && l.url === best.url) continue;
-              if (l.url) {
-                const vl = vlRankLabel(l.boss_name, l.vl_rank);
-                let logLine = `> `;
-                if (vl) logLine += `**${vl}** — `;
-                if (l.success === true) {
-                  logLine += `**Kill Log** → ${l.url}`;
-                } else {
-                  logLine += `${l.url}`;
-                }
-                
-                const metaParts: string[] = [];
-                if (formatterIncludeResults) {
-                  if (l.success === true) {
-                    metaParts.push("Victory");
-                  } else if (l.boss_hp_left !== undefined && l.boss_hp_left !== null && shouldShowHpLeft(l)) {
-                    metaParts.push(`Failed - ${l.boss_hp_left.toFixed(2)}% left${l.ura_health_regen === "AHR" ? " AHR" : ""}`);
-                  } else {
-                    metaParts.push("Failed");
-                  }
-                }
-                if (formatterIncludeBossTime && l.duration) {
-                  // Non-convergence logs: duration is the boss/encounter time.
-                  // Convergences: only show boss time when boss_duration was actually fetched
-                  // (from EI). If unavailable, omit it rather than falling back to the total
-                  // convergence time, which would duplicate "Total Convergence Time".
-                  if (l.is_convergence) {
-                    if (l.boss_duration != null) metaParts.push(formatDuration(l.boss_duration));
-                  } else {
-                    metaParts.push(formatDuration(l.duration));
-                  }
-                }
-                if (formatterIncludeDates && l.timestamp) {
-                  metaParts.push(l.timestamp.split(" ")[0]);
-                }
-                
-                if (metaParts.length > 0) {
-                  logLine += ` *(${metaParts.join(" | ")})*`;
-                }
-                lines.push(logLine);
-              }
-            }
-            if (best) {
-              const bestLog = sortedLogs.find((l) => l.url === best!.url);
-              const vl = vlRankLabel(bestLog?.boss_name, bestLog?.vl_rank);
-              let bestLine = `> **Best Pull** → `;
-              if (vl) bestLine += `**${vl}** — `;
-              bestLine += best.url;
-              const metaParts: string[] = [];
-              if (formatterIncludeResults) {
-                if (bestLog?.success === true) {
-                  metaParts.push("Victory");
-                } else if (bestLog?.boss_hp_left !== undefined && bestLog?.boss_hp_left !== null && shouldShowHpLeft(bestLog)) {
-                  metaParts.push(`Failed - ${bestLog.boss_hp_left.toFixed(2)}% left${bestLog.ura_health_regen === "AHR" ? " AHR" : ""}`);
-                } else {
-                  metaParts.push("Failed");
-                }
-              }
-              if (formatterIncludeBossTime && bestLog?.duration) {
-                if (bestLog.is_convergence) {
-                  if (bestLog.boss_duration != null) metaParts.push(formatDuration(bestLog.boss_duration));
-                } else {
-                  metaParts.push(formatDuration(bestLog.duration));
-                }
-              }
-              if (formatterIncludeDates && bestLog?.timestamp) {
-                metaParts.push(bestLog.timestamp.split(" ")[0]);
-              }
-              if (metaParts.length > 0) {
-                bestLine += ` *(${metaParts.join(" | ")})*`;
-              }
-              lines.push(bestLine);
-            }
-          }
-          lines.push("");
-          const catAllLogs = [...bossMap.values()].flat();
-          const catConvTotal = catAllLogs.filter(l => l.is_convergence).reduce((s, l) => s + (l.duration ?? 0), 0);
-          if (formatterIncludeConvTime && catConvTotal > 0) {
-            lines.push(`> **Total Convergence Time:** ${formatDuration(catConvTotal)}`);
-          }
-        }
-      }
-    }
-
-    // ── Harvest Temple (The Dragonvoid) wipe-tally ──────────────────────
-    // Group every selected Dragonvoid attempt by the phase where it ended, then
-    // emit `**{phase}** ({count})` followed by one bullet per log URL, ordered
-    // by fight progression (kills sort last under Soo-Won ✅).
-    if (dragonvoidSelected.length > 0) {
-      if (lines.length > 0) lines.push("");
-      lines.push(`# **End of Dragons Strikes**`);
-      lines.push("");
-      lines.push("**Harvest Temple**");
-      lines.push("__**The Dragonvoid**__");
-      lines.push("");
-
-      const byWipe = new Map<string, { label: string; order: number; logs: UploadRecord[] }>();
-      for (const log of dragonvoidSelected) {
-        const wp = dragonvoidWipePoint(log)!;
-        const key = wp.key;
-        if (!byWipe.has(key)) byWipe.set(key, { label: wp.name, order: wp.order, logs: [] });
-        byWipe.get(key)!.logs.push(log);
-      }
-
-      const groups = [...byWipe.values()].sort((a, b) => b.order - a.order);
-      for (const g of groups) {
-        const count = g.logs.length;
-        const label = g.order >= 9999 ? `${g.label} ✅` : g.label;
-        lines.push(`**${label}** (${count})`);
-        for (const l of g.logs) {
-          if (l.url) lines.push(`- ${l.url}`);
-        }
-        lines.push("");
-      }
-    }
-
-    return lines.join("\n").trim();
+    return selected;
   });
 
 
@@ -7791,7 +7221,7 @@ async function testWebhook(wh: any) {
       {/if}
 
       <div style="display: flex; gap: 20px; align-items: flex-start; width: 100%;">
-        <div style="flex: {showFormatterPanel ? '0 0 65%' : '1 1 100%'}; min-width: 0;">
+        <div style="flex: 1 1 100%; min-width: 0;">
           {#if uploadingLogs.length > 0}
             <div class="active-uploads-float">
               {#each visibleUploads as log (log.file_path)}
@@ -8028,66 +7458,6 @@ async function testWebhook(wh: any) {
             </div>
           {/if}
         </div>
-        {#if showFormatterPanel}
-          <div class="formatter-sidebar-panel" style="flex: 0 0 35%; max-width: 35%; background: #10111a; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; padding: 16px; position: sticky; top: 0; display: flex; flex-direction: column; gap: 14px; box-sizing: border-box; max-height: calc(100vh - 90px); overflow-y: auto;">
-            <div style="border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 8px;">
-              <h3 style="margin: 0; font-size: 13px; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 6px;">✍️ Smart Formatter</h3>
-              <p style="margin: 3px 0 0 0; font-size: 10px; color: var(--text-muted);">Format combat log links for Discord share</p>
-            </div>
-            <div style="display: flex; flex-direction: column; gap: 5px;">
-              <span style="font-size: 10px; font-weight: 600; color: rgba(255,255,255,0.6);">Custom Header Text</span>
-              <textarea placeholder="e.g. Raid night logs! @everyone..." bind:value={customFormatterHeader} style="width: 100%; height: 50px; background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: #fff; padding: 6px 10px; font-size: 11px; resize: none; font-family: var(--font); box-sizing: border-box; outline: none; transition: border-color 0.15s;"></textarea>
-            </div>
-            <div style="display: flex; flex-direction: column; gap: 8px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.04); padding: 10px; border-radius: 8px;">
-              <span style="font-size: 10px; font-weight: 700; color: rgba(255,255,255,0.4); margin-bottom: 2px; text-transform: uppercase; letter-spacing: 0.5px;">Include Info</span>
-              <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                <span>Show Victory / Failure Results</span>
-                <input type="checkbox" bind:checked={formatterIncludeResults} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-              </label>
-              {#if hasConvergenceSelected}
-              <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                <span>Add Total Convergence Time</span>
-                <input type="checkbox" bind:checked={formatterIncludeConvTime} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-              </label>
-              {/if}
-              <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                <span>Add Boss Time</span>
-                <input type="checkbox" bind:checked={formatterIncludeBossTime} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-              </label>
-              <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                <span>Show Dates</span>
-                <input type="checkbox" bind:checked={formatterIncludeDates} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-              </label>
-              <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                <span>Show Spec Compositions</span>
-                <input type="checkbox" bind:checked={formatterIncludeSpecs} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-              </label>
-              <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                <span>Best Pull (lowest HP left)</span>
-                <input type="checkbox" bind:checked={formatterIncludeBestPull} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-              </label>
-              </div>
-            <div style="display: flex; flex-direction: column; gap: 5px; flex: 1; min-height: 150px;">
-              <span style="font-size: 10px; font-weight: 600; color: rgba(255,255,255,0.6); display: flex; justify-content: space-between; align-items: center;">
-                <span>Live Discord Format Preview (Editable ✍️)</span>
-                <button type="button" onclick={resetFormatterText} style="background: none; border: none; color: var(--accent); font-size: 9px; cursor: pointer; padding: 0;" title="Reset edits to match settings above">Reset Edits</button>
-              </span>
-              <textarea bind:value={liveFormattedText} oninput={(e) => { manualEdit = (e.currentTarget as HTMLTextAreaElement).value; }} style="background: rgba(0,0,0,0.3); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px; padding: 10px; font-family: monospace; font-size: 10.5px; color: #a78bfa; height: 180px; resize: none; overflow-y: auto; margin: 0; box-sizing: border-box; outline: none; width: 100%;"></textarea>
-            </div>
-            <button class="creator-btn save" onclick={copyFormatterTextToClipboard} style="width: 100%; padding: 8px; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; border: none; border-radius: 6px; background: var(--accent); color: #fff; transition: background 0.15s;">
-              <i class="fa-solid fa-copy"></i> Copy Formatted Logs
-            </button>
-            <div style="margin-top: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 10px; font-weight: 600; {formatterOverLimit ? 'color: #f87171;' : 'color: rgba(255,255,255,0.45);'}">
-              <span>{formatterCharCount} / {DISCORD_CHAR_LIMIT} chars</span>
-              {#if formatterOverLimit}
-                <span style="color: #f87171;">⚠ Exceeds Discord's 2000-char limit — paste will prompt for a .txt file. Toggle off Dates/Specs or split the batch.</span>
-              {/if}
-            </div>
-            {#if formatterCopyFeedback}
-            <div style="margin-top: 8px; text-align: center; font-size: 11px; font-weight: 600; color: #4ade80; opacity: 1; transition: opacity 0.3s ease;">✓ Info Copied</div>
-            {/if}
-          </div>
-        {/if}
       </div>
       </div>
     {:else if activeTab === "analytics"}
@@ -9213,7 +8583,7 @@ async function testWebhook(wh: any) {
         {/if}
 
         <div style="display: flex; gap: 20px; align-items: flex-start; width: 100%;">
-          <div style="flex: {showFormatterPanel ? '0 0 65%' : '1 1 100%'}; min-width: 0;">
+          <div style="flex: 1 1 100%; min-width: 0;">
             {#if getFilteredSessionLogs(activeSession).length === 0}
               <div class="empty-state card" style="margin-top: 12px;">
                 <div class="empty-icon"><i class="fa-solid fa-folder-open"></i></div>
@@ -9224,67 +8594,6 @@ async function testWebhook(wh: any) {
               {@render recordsListRenderer(groupLogsForSession(getFilteredSessionLogs(activeSession)), subFolderId, activeSession)}
             {/if}
           </div>
-          {#if showFormatterPanel}
-            <!-- formatter panel (same as Feed) -->
-            <div class="formatter-sidebar-panel" style="flex: 0 0 35%; max-width: 35%; background: #10111a; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; padding: 16px; position: sticky; top: 0; display: flex; flex-direction: column; gap: 14px; box-sizing: border-box; max-height: calc(100vh - 90px); overflow-y: auto;">
-              <div style="border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 8px;">
-                <h3 style="margin: 0; font-size: 13px; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 6px;">✍️ Smart Formatter</h3>
-                <p style="margin: 3px 0 0 0; font-size: 10px; color: var(--text-muted);">Format combat log links for Discord share</p>
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 5px;">
-                <span style="font-size: 10px; font-weight: 600; color: rgba(255,255,255,0.6);">Custom Header Text</span>
-                <textarea placeholder="e.g. Raid night logs! @everyone..." bind:value={customFormatterHeader} style="width: 100%; height: 50px; background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: #fff; padding: 6px 10px; font-size: 11px; resize: none; font-family: var(--font); box-sizing: border-box; outline: none; transition: border-color 0.15s;"></textarea>
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 8px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.04); padding: 10px; border-radius: 8px;">
-                <span style="font-size: 10px; font-weight: 700; color: rgba(255,255,255,0.4); margin-bottom: 2px; text-transform: uppercase; letter-spacing: 0.5px;">Include Info</span>
-                <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                  <span>Show Victory / Failure Results</span>
-                  <input type="checkbox" bind:checked={formatterIncludeResults} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-                </label>
-                {#if hasConvergenceSelected}
-                <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                  <span>Add Total Convergence Time</span>
-                  <input type="checkbox" bind:checked={formatterIncludeConvTime} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-                </label>
-                {/if}
-                <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                  <span>Add Boss Time</span>
-                  <input type="checkbox" bind:checked={formatterIncludeBossTime} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-                </label>
-                <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                  <span>Show Dates</span>
-                  <input type="checkbox" bind:checked={formatterIncludeDates} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-                </label>
-                <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                  <span>Show Spec Compositions</span>
-                  <input type="checkbox" bind:checked={formatterIncludeSpecs} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-                </label>
-                <label style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: rgba(255,255,255,0.8); cursor: pointer;">
-                  <span>Best Pull (lowest HP left)</span>
-                  <input type="checkbox" bind:checked={formatterIncludeBestPull} onclick={() => { formatterKey++; }} style="accent-color: var(--accent); cursor: pointer;"/>
-                </label>
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 5px; flex: 1; min-height: 150px;">
-                <span style="font-size: 10px; font-weight: 600; color: rgba(255,255,255,0.6); display: flex; justify-content: space-between; align-items: center;">
-                  <span>Live Discord Format Preview (Editable ✍️)</span>
-                  <button type="button" onclick={resetFormatterText} style="background: none; border: none; color: var(--accent); font-size: 9px; cursor: pointer; padding: 0;" title="Reset edits to match settings above">Reset Edits</button>
-                </span>
-                <textarea bind:value={liveFormattedText} oninput={(e) => { manualEdit = (e.currentTarget as HTMLTextAreaElement).value; }} style="background: rgba(0,0,0,0.3); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px; padding: 10px; font-family: monospace; font-size: 10.5px; color: #a78bfa; height: 180px; resize: none; overflow-y: auto; margin: 0; box-sizing: border-box; outline: none; width: 100%;"></textarea>
-              </div>
-              <button class="creator-btn save" onclick={copyFormatterTextToClipboard} style="width: 100%; padding: 8px; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; border: none; border-radius: 6px; background: var(--accent); color: #fff; transition: background 0.15s;">
-                <i class="fa-solid fa-copy"></i> Copy Formatted Logs
-              </button>
-              <div style="margin-top: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 10px; font-weight: 600; {formatterOverLimit ? 'color: #f87171;' : 'color: rgba(255,255,255,0.45);'}">
-                <span>{formatterCharCount} / {DISCORD_CHAR_LIMIT} chars</span>
-                {#if formatterOverLimit}
-                  <span style="color: #f87171;">⚠ Exceeds Discord's 2000-char limit — paste will prompt for a .txt file. Toggle off Dates/Specs or split the batch.</span>
-                {/if}
-              </div>
-              {#if formatterCopyFeedback}
-              <div style="margin-top: 8px; text-align: center; font-size: 11px; font-weight: 600; color: #4ade80; opacity: 1; transition: opacity 0.3s ease;">✓ Info Copied</div>
-              {/if}
-            </div>
-          {/if}
         </div>
       </div>
       {/if}
@@ -9950,6 +9259,13 @@ async function testWebhook(wh: any) {
     {/each}
   </div>
 {/if}
+
+<LogFormatterModal
+  logs={selectedLogsList}
+  ctx={formatterContext}
+  open={showFormatterPanel}
+  onclose={() => (showFormatterPanel = false)}
+/>
 
 {#if statsModal}
   <StatsModal
