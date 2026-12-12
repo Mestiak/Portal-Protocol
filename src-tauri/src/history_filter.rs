@@ -319,8 +319,8 @@ fn query_filtered_conn(conn: &Connection, f: &HistoryFilters, page: usize, limit
     let count_sql = format!("SELECT COUNT(*) FROM history WHERE {where_sql}");
     let mut count_stmt = conn.prepare(&count_sql).map_err(|e| e.to_string())?;
     let total: usize = count_stmt
-        .query_row(rusqlite::params_from_iter(values.iter().cloned()), |row| row.get(0))
-        .map_err(|e| e.to_string())?;
+            .query_row(rusqlite::params_from_iter(values.iter().cloned()), |row| row.get::<_, i64>(0))
+            .map_err(|e| e.to_string())? as usize;
 
     let offset = page.saturating_mul(limit);
     let data_sql = format!(

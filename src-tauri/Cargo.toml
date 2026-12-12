@@ -36,4 +36,4 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["full"] }
 rfd = "0.15"
 flate2 = "1"
-rusqlite = { version = "0.31", features = ["bundled", "serde_json"] }
+rusqlite = { version = "0.41", features = ["bundled", "serde_json"] }
