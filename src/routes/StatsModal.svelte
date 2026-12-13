@@ -8,6 +8,14 @@
   import { extractPhaseStats, type PhaseStat } from "#lib/phaseStats";
   import { extractDefenseSupport, type DefenseSupportStats, type DefensePlayerStat, type SupportPlayerStat, type RecapSource } from "#lib/defenseSupport";
   import { fmt, fmtPct, fmtTime } from "#lib/format";
+  import {
+    mergeProviderSources,
+    providerIconsForPlayer,
+    providerKey,
+    type PlayerDpsSource,
+    type ProviderIcon,
+    type SupportPlayerSource,
+  } from "#lib/boonProviders";
   import { slide } from "svelte/transition";
   import { cubicInOut } from "svelte/easing";
   import CerusDashboard from "./CerusDashboard.svelte";
@@ -729,6 +737,37 @@
   let supportPlayers = $derived<SupportPlayerStat[]>(
     defenseSupport ? (defenseSupport.support[selectedPhase] ?? []) : [],
   );
+
+  // Icons shown next to a player when they generated Quickness/Alacrity for the
+  // group in the selected phase. The support table carries outgoing generation;
+  // the phase player table carries DPS/profession for the healer rule.
+  let providerIconsByAccount = $derived.by(() => {
+    if (!defenseSupport) return new Map<string, ProviderIcon[]>();
+
+    const players: PlayerDpsSource[] = phasePlayers.map((p) => ({
+      name: p.name,
+      account: p.account,
+      profession: p.profession,
+      group: p.group,
+      dps: p.dps,
+    }));
+    const support: SupportPlayerSource[] = supportPlayers.map((p) => ({
+      name: p.name,
+      account: p.account,
+      profession: p.profession,
+      group: p.group,
+      groupBoons: p.groupBoons.map((b) => ({
+        id: b.id,
+        generation: b.generation,
+      })),
+    }));
+    const merged = mergeProviderSources(players, support);
+    const icons = new Map<string, ProviderIcon[]>();
+    for (const p of merged) {
+      icons.set(providerKey(p), providerIconsForPlayer(p, merged));
+    }
+    return icons;
+  });
 
   let supportSummary = $derived.by(() => {
     const sum = (f: (p: SupportPlayerStat) => number) => supportPlayers.reduce((a, p) => a + f(p), 0);
@@ -1739,6 +1778,18 @@
                             <span class="toon">{p.name}</span>
                             <span class="account">{p.account}</span>
                           </div>
+                          {#if (providerIconsByAccount.get(providerKey(p)) ?? []).length > 0}
+                            <div class="player-provider-icons">
+                              {#each providerIconsByAccount.get(providerKey(p)) ?? [] as icon (icon.id)}
+                                <img
+                                  class="provider-icon"
+                                  src={icon.icon}
+                                  alt=""
+                                  title={`${icon.label} provider · ${icon.generation.toFixed(1)}% generated`}
+                                />
+                              {/each}
+                            </div>
+                          {/if}
                           <span class="sub-badge" title="Squad / subgroup">Sub {p.group}</span>
                         </div>
                       </td>
@@ -3059,6 +3110,8 @@
   .player-cell { display: flex; align-items: center; gap: 8px; }
   .prof-icon { width: 20px; height: 20px; border-radius: 5px; background: #0c0c0f; flex-shrink: 0; }
   .player-names { display: flex; flex-direction: column; line-height: 1.15; }
+  .player-provider-icons { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+  .provider-icon { width: 14px; height: 14px; flex-shrink: 0; object-fit: contain; }
   .toon { font-size: 11px; font-weight: 600; color: var(--text); }
   .account { font-size: 9px; font-style: italic; color: var(--text-muted); }
   .sub-badge {
