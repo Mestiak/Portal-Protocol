@@ -49,16 +49,31 @@ export const ALACRITY_ID = 30328;
 export const PROVIDER_GENERATION_MIN = 20;
 
 const HEALER_SPECS = new Set([
-  "reventist",
-  "protector",
-  "troubadour",
-  "chronomancer",
+  "firebrand",
   "luminary",
-  "evoker",
-  "wild hunter",
+  "willbender",
+  "herald",
+  "renegade",
+  "vindicator",
+  "conduit",
+  "berserker",
+  "bladesworn",
+  "paragon",
+  "scrapper",
+  "mechanist",
+  "amalgam",
   "druid",
+  "untamed",
+  "specter",
+  "tempest",
+  "catalyst",
+  "evoker",
+  "chronomancer",
+  "mirage",
+  "troubadour",
+  "scourge",
+  "harbinger",
   "ritualist",
-  "virtuoso",
 ].map((name) => name.toLowerCase()));
 
 const QUICKNESS_ICON = "/boons/quickness.png";
