@@ -47,7 +47,6 @@ export interface PlayerDpsSource {
 export const QUICKNESS_ID = 1187;
 export const ALACRITY_ID = 30328;
 export const PROVIDER_GENERATION_MIN = 20;
-export const HEALER_DPS_RATIO_MAX = 0.25;
 
 const HEALER_SPECS = new Set([
   "reventist",
@@ -83,15 +82,6 @@ export function providerKey(p: {
   return p.account || `${p.name}\u0000${p.profession}\u0000${p.group}`;
 }
 
-export function medianDps(players: ProviderPlayer[]): number {
-  if (players.length === 0) return 0;
-  const values = players.map((p) => num(p.dps)).sort((a, b) => a - b);
-  const mid = Math.floor(values.length / 2);
-  return values.length % 2 === 1
-    ? values[mid]
-    : (values[mid - 1] + values[mid]) / 2;
-}
-
 export function mergeProviderSources(
   players: PlayerDpsSource[],
   support: SupportPlayerSource[],
@@ -120,13 +110,9 @@ export function mergeProviderSources(
 
 export function providerIconsForPlayer(
   player: ProviderPlayer,
-  squad: ProviderPlayer[],
 ): ProviderIcon[] {
-  const median = medianDps(squad);
-  const isHealer =
-    HEALER_SPECS.has(normalize(player.profession)) &&
-    median > 0 &&
-    num(player.dps) < median * HEALER_DPS_RATIO_MAX;
+  // Healer icons follow the profession; damage does not change that.
+  const isHealer = HEALER_SPECS.has(normalize(player.profession));
 
   const icons: ProviderIcon[] = [];
   const add = (
