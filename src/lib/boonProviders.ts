@@ -47,6 +47,7 @@ export interface PlayerDpsSource {
 export const QUICKNESS_ID = 1187;
 export const ALACRITY_ID = 30328;
 export const PROVIDER_GENERATION_MIN = 20;
+export const HEALER_DPS_RATIO_MAX = 0.75;
 
 const HEALER_SPECS = new Set([
   "firebrand",
@@ -98,6 +99,15 @@ export function providerKey(p: {
   return p.account || `${p.name}\u0000${p.profession}\u0000${p.group}`;
 }
 
+export function medianDps(players: ProviderPlayer[]): number {
+  if (players.length === 0) return 0;
+  const values = players.map((p) => num(p.dps)).sort((a, b) => a - b);
+  const mid = Math.floor(values.length / 2);
+  return values.length % 2 === 1
+    ? values[mid]
+    : (values[mid - 1] + values[mid]) / 2;
+}
+
 export function mergeProviderSources(
   players: PlayerDpsSource[],
   support: SupportPlayerSource[],
@@ -126,9 +136,16 @@ export function mergeProviderSources(
 
 export function providerIconsForPlayer(
   player: ProviderPlayer,
+  squad?: ProviderPlayer[],
 ): ProviderIcon[] {
-  // Healer icons follow the profession; damage does not change that.
-  const isHealer = HEALER_SPECS.has(normalize(player.profession));
+  // The UI passes the full squad; a missing squad skips the DPS gate (test/default).
+  const median = squad ? medianDps(squad) : Number.POSITIVE_INFINITY;
+  // Healer specs below the squad's 75% DPS median get the heal icon; at or
+  // above it they are playing damage and get the DPS icon.
+  const isHealer =
+    HEALER_SPECS.has(normalize(player.profession)) &&
+    median > 0 &&
+    num(player.dps) < median * HEALER_DPS_RATIO_MAX;
 
   const icons: ProviderIcon[] = [];
   const add = (

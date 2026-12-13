@@ -764,7 +764,7 @@
     const merged = mergeProviderSources(players, support);
     const icons = new Map<string, ProviderIcon[]>();
     for (const p of merged) {
-      icons.set(providerKey(p), providerIconsForPlayer(p));
+      icons.set(providerKey(p), providerIconsForPlayer(p, merged));
     }
     return icons;
   });
