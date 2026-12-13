@@ -54,6 +54,7 @@ const HEALER_SPECS = new Set([
   "troubadour",
   "chronomancer",
   "luminary",
+  "evoker",
   "wild hunter",
   "druid",
   "ritualist",
