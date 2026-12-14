@@ -300,7 +300,7 @@ pub fn ei_enabled() -> bool {
     }
 }
 
-/// Best-effort check that the .NET 8 Desktop Runtime EI needs is present.
+/// Best-effort check that the .NET 10 Desktop Runtime EI needs is present.
 /// Framework-dependent EI requires `dotnet` on PATH OR the runtime registered
 /// under the user's dotnet root. We probe by resolving `dotnet` (cheap, and the
 /// app already runs under a .NET-capable host on dev machines). Returns an error
@@ -439,7 +439,7 @@ pub fn run_ei(app: &AppHandle, input: &Path) -> Result<Value, String> {
     }
     let out = found.ok_or_else(|| {
         format!(
-            "Elite Insights produced no JSON for {} (is the .NET 8 Desktop Runtime installed?)",
+            "Elite Insights produced no JSON for {} (is the .NET 10 Desktop Runtime installed?)",
             input.display()
         )
     })?;
@@ -523,7 +523,7 @@ fn run_ei_html(app: &AppHandle, input: &Path) -> Result<PathBuf, String> {
     }
     let out = found.ok_or_else(|| {
         format!(
-            "Elite Insights produced no HTML for {} (is the .NET 8 Desktop Runtime installed?)",
+            "Elite Insights produced no HTML for {} (is the .NET 10 Desktop Runtime installed?)",
             input.display()
         )
     })?;
@@ -683,6 +683,15 @@ pub fn store_local_ei_report(app: &AppHandle, file_path: &str, raw: Value) {
     // permalink cache uses applies here too (the two cache key namespaces share
     // the same `ei_cache/` dir, so a single cap bounds both).
     let _ = crate::ei_runner::ei_cache_prune_disk(app);
+}
+
+/// Remove every local-path-keyed cache entry for a log: compact stats, raw EI
+/// JSON, and cached HTML report. Used when the source log and its History entry
+/// are deleted so a later re-upload cannot reuse stale parsed data.
+pub fn remove_log_caches(app: &AppHandle, file_path: &str) {
+    let _ = std::fs::remove_file(stats_cache_path(app, file_path));
+    let _ = std::fs::remove_file(ei_cache_path_local(app, file_path));
+    let _ = std::fs::remove_file(ei_html_cache_path(app, file_path));
 }
 
 /// Old Lion's Court phase derivation helpers.
@@ -1628,7 +1637,7 @@ fn dirs_local_data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
-/// Frontend-facing runtime check. Returns whether the .NET 8 Desktop Runtime
+/// Frontend-facing runtime check. Returns whether the .NET 10 Desktop Runtime
 /// (needed by the bundled EI) is present, plus the download URL when missing,
 /// so the UI can show a one-time, friendly setup notice.
 #[derive(serde::Serialize)]
@@ -1804,8 +1813,8 @@ pub async fn open_ei_html_report(app: AppHandle, file_path: String) -> Result<St
     }
     if crate::ei_runner::check_dotnet_runtime().is_err() {
         return Err(
-            "Elite Insights needs the .NET 8 Desktop Runtime to generate reports. \
-             Install it (free) from https://dotnet.microsoft.com/en-us/download/dotnet/8.0/runtime"
+            "Elite Insights needs the .NET 10 Desktop Runtime to generate reports. \
+                         Install it (free) from https://dotnet.microsoft.com/en-us/download/dotnet/10.0/runtime"
                 .to_string(),
         );
     }

@@ -9,8 +9,6 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 
-use crate::evtc_parser;
-
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -46,10 +44,20 @@ pub struct MissingLogsSnapshot {
     pub queuedCount: u32,
     pub activeCount: u32,
     pub unreadableCount: u32,
+    pub excludedConvergences: u32,
+    pub excludedMinFight: u32,
     pub scannedAtMs: u64,
     pub error: Option<String>,
     pub items: Vec<MissingLogItem>,
     pub hasMore: bool,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingScanOptions {
+    pub exclude_convergences: bool,
+    #[serde(default)]
+    pub include_min_fight_skipped: bool,
 }
 
 /// Scan a log folder and return one page of logs that are not in History.
@@ -58,6 +66,7 @@ pub struct MissingLogsSnapshot {
 /// `active` entries make a log pending. Paths are compared with the same normalization
 /// the uploader/history uses (forward slashes normalized to backslashes, trimmed,
 /// lowercased).
+#[allow(dead_code)]
 pub fn scan_missing_logs_sync(
     root: &Path,
     history_paths: &HashSet<String>,
@@ -66,6 +75,29 @@ pub fn scan_missing_logs_sync(
     stability_ms: u64,
     offset: usize,
     limit: usize,
+) -> Result<MissingLogsSnapshot, String> {
+    scan_missing_logs_filtered_sync(
+        root,
+        history_paths,
+        queue_entries,
+        now_ms,
+        stability_ms,
+        offset,
+        limit,
+        MissingScanOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn scan_missing_logs_filtered_sync(
+    root: &Path,
+    history_paths: &HashSet<String>,
+    queue_entries: &[(String, String)],
+    now_ms: u64,
+    stability_ms: u64,
+    offset: usize,
+    limit: usize,
+    options: MissingScanOptions,
 ) -> Result<MissingLogsSnapshot, String> {
     if limit == 0 {
         return Err("Page limit must be greater than zero".to_string());
@@ -97,9 +129,6 @@ pub fn scan_missing_logs_sync(
         .collect();
 
     let mut missing: Vec<MissingLogItem> = Vec::new();
-    let mut ready_count = 0u32;
-    let mut queued_count = 0u32;
-    let mut active_count = 0u32;
     let total_logs = log_files.len() as u32;
 
     for mut item in log_files {
@@ -112,14 +141,43 @@ pub fn scan_missing_logs_sync(
             Some("queued") => MissingStatus::Queued,
             _ => MissingStatus::Ready,
         };
-        match status {
-            MissingStatus::Ready => ready_count += 1,
-            MissingStatus::Queued => queued_count += 1,
-            MissingStatus::Active => active_count += 1,
-        }
         item.status = status;
         missing.push(item);
     }
+
+    // Min-fight is intentionally not filtered here: each upload checks its own
+    // duration before uploading (see uploader.rs). Filtering in the scan would
+    // require reading every log before Start and defeat the in-flight behavior.
+    let excluded_convergences = if options.exclude_convergences {
+        missing
+            .iter()
+            .filter(|item| item.status == MissingStatus::Ready && is_convergence_like(item))
+            .count() as u32
+    } else {
+        0
+    };
+    let excluded_min_fight = 0u32;
+    if options.exclude_convergences {
+        missing.retain(|item| {
+            if item.status != MissingStatus::Ready {
+                return true;
+            }
+            !is_convergence_like(item)
+        });
+    }
+
+    let ready_count = missing
+        .iter()
+        .filter(|item| item.status == MissingStatus::Ready)
+        .count() as u32;
+    let queued_count = missing
+        .iter()
+        .filter(|item| item.status == MissingStatus::Queued)
+        .count() as u32;
+    let active_count = missing
+        .iter()
+        .filter(|item| item.status == MissingStatus::Active)
+        .count() as u32;
 
     missing.sort_by(|a, b| {
         b.modifiedMs
@@ -145,6 +203,8 @@ pub fn scan_missing_logs_sync(
         queuedCount: queued_count,
         activeCount: active_count,
         unreadableCount: unreadable_count,
+        excludedConvergences: excluded_convergences,
+        excludedMinFight: excluded_min_fight,
         scannedAtMs: now_ms,
         error: None,
         items: page,
@@ -291,13 +351,14 @@ pub struct MissingBatchItem {
     pub modifiedMs: u64,
     pub status: MissingBatchStatus,
     pub error: Option<String>,
+    pub check_min_fight: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MissingStartOptions {
     pub exclude_convergences: bool,
-    pub exclude_min_fight: bool,
+    pub check_min_fight: bool,
 }
 
 fn now_ms() -> u64 {
@@ -311,6 +372,7 @@ fn scan_snapshot_for_app(
     app: &AppHandle,
     offset: usize,
     limit: usize,
+    options: MissingScanOptions,
 ) -> Result<MissingLogsSnapshot, String> {
     let config = crate::config::load_config(app);
     if config.logs_directory.trim().is_empty() {
@@ -323,12 +385,23 @@ fn scan_snapshot_for_app(
         guard.iter().cloned().collect()
     };
     let history: HashSet<String> = history_paths.into_iter().collect();
+    let mut history = history;
+    let skipped_min_fight = if options.include_min_fight_skipped {
+        Vec::new()
+    } else {
+        load_min_fight_skipped(app)
+    };
+    if !options.include_min_fight_skipped {
+        for skipped in &skipped_min_fight {
+            history.insert(crate::config::normalize_path(skipped));
+        }
+    }
     let queue_entries = crate::uploader::queue_entries();
     let stability_ms = config
         .watch_stability_delay_ms
         .saturating_add(1500)
         .max(2000);
-    scan_missing_logs_sync(
+    let mut snapshot = scan_missing_logs_filtered_sync(
         &root,
         &history,
         &queue_entries,
@@ -336,15 +409,32 @@ fn scan_snapshot_for_app(
         stability_ms,
         offset,
         limit,
-    )
+        options,
+    )?;
+    // The scan already hid these paths via history. Count only paths that still
+    // exist so a stale marker from a deleted log doesn't inflate the "excluded"
+    // total in the modal summary.
+    snapshot.excludedMinFight = skipped_min_fight
+        .iter()
+        .filter(|path| {
+            let path = std::path::Path::new(path);
+            path.exists() && path.starts_with(&root)
+        })
+        .count() as u32;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub async fn scan_missing_logs(app: AppHandle) -> Result<MissingLogsSnapshot, String> {
+pub async fn scan_missing_logs(
+    app: AppHandle,
+    options: MissingScanOptions,
+) -> Result<MissingLogsSnapshot, String> {
     let app_handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || scan_snapshot_for_app(&app_handle, 0, 200))
-        .await
-        .map_err(|e| format!("Missing-log scan failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_snapshot_for_app(&app_handle, 0, 200, options)
+    })
+    .await
+    .map_err(|e| format!("Missing-log scan failed: {e}"))?
 }
 
 #[tauri::command]
@@ -352,6 +442,7 @@ pub async fn get_missing_logs_page(
     app: AppHandle,
     offset: u32,
     limit: u32,
+    options: MissingScanOptions,
 ) -> Result<Vec<MissingLogItem>, String> {
     if limit == 0 || limit > 500 {
         return Err("Page limit must be between 1 and 500".to_string());
@@ -360,7 +451,7 @@ pub async fn get_missing_logs_page(
     let offset = offset as usize;
     let limit = limit as usize;
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
-        scan_snapshot_for_app(&app_handle, offset, limit)
+        scan_snapshot_for_app(&app_handle, offset, limit, options)
     })
     .await
     .map_err(|e| format!("Missing-log scan failed: {e}"))?
@@ -373,21 +464,67 @@ fn is_convergence_like(item: &MissingLogItem) -> bool {
     hay.contains("convergence") || hay.contains("convergences")
 }
 
-fn min_fight_excluded(duration_seconds: Option<f64>, min_log_seconds: f64) -> bool {
-    min_log_seconds > 0.0
-        && duration_seconds
-            .map(|d| d > 0.0 && d < min_log_seconds)
-            .unwrap_or(false)
+#[derive(Serialize, Deserialize, Default)]
+struct MinFightSkippedStore {
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
+fn min_fight_skipped_path(app: &AppHandle) -> std::path::PathBuf {
+    let mut path = crate::config::get_config_dir(app);
+    path.push("min_fight_skipped.json");
+    path
+}
+
+fn load_min_fight_skipped(app: &AppHandle) -> Vec<String> {
+    let path = min_fight_skipped_path(app);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<MinFightSkippedStore>(&content).ok())
+        .map(|store| store.paths)
+        .unwrap_or_default()
+}
+
+fn save_min_fight_skipped(app: &AppHandle, paths: &[String]) -> Result<(), String> {
+    let path = min_fight_skipped_path(app);
+    let store = MinFightSkippedStore {
+        paths: paths.to_vec(),
+    };
+    let json = serde_json::to_string(&store).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+/// Remember a log that was skipped for being under the min-fight threshold, so
+/// it does not reappear in the missing-log list on the next scan/refresh.
+pub fn mark_min_fight_skipped(app: &AppHandle, path: &str) -> Result<(), String> {
+    let normalized = crate::config::normalize_path(path);
+    let mut paths = load_min_fight_skipped(app);
+    if !paths.iter().any(|p| crate::config::normalize_path(p) == normalized) {
+        paths.push(normalized);
+        save_min_fight_skipped(app, &paths)?;
+    }
+    Ok(())
+}
+
+/// Forget a min-fight skip so a manual upload / manual retry can process it.
+pub fn clear_min_fight_skipped(app: &AppHandle, path: &str) -> Result<(), String> {
+    let normalized = crate::config::normalize_path(path);
+    let paths = load_min_fight_skipped(app);
+    let filtered: Vec<String> = paths
+        .into_iter()
+        .filter(|p| crate::config::normalize_path(p) != normalized)
+        .collect();
+    save_min_fight_skipped(app, &filtered)
+}
+
+#[allow(dead_code)]
 fn build_missing_batch(
     ready: Vec<MissingLogItem>,
     options: &MissingStartOptions,
-    min_log_seconds: f64,
 ) -> (Vec<MissingBatchItem>, u32, u32) {
     let mut items = Vec::with_capacity(ready.len());
     let mut excluded_convergences = 0u32;
-    let mut excluded_min_fight = 0u32;
+    let excluded_min_fight = 0u32;
 
     for item in ready {
         let mut status = MissingBatchStatus::Queued;
@@ -397,22 +534,11 @@ fn build_missing_batch(
             status = MissingBatchStatus::Excluded;
             error = Some("Convergence".to_string());
             excluded_convergences += 1;
-        } else if options.exclude_min_fight && min_log_seconds > 0.0 {
-            if let Ok(bytes) = fs::read(&item.path) {
-                let duration = evtc_parser::parse_full_fight_duration(&bytes)
-                    .or_else(|| evtc_parser::parse_duration(&bytes));
-                if min_fight_excluded(duration, min_log_seconds) {
-                    status = MissingBatchStatus::Excluded;
-                    error = Some(format!(
-                        "Min fight: {:.1}s (limit {:.0}s)",
-                        duration.unwrap_or(0.0),
-                        min_log_seconds
-                    ));
-                    excluded_min_fight += 1;
-                }
-            }
         }
 
+        // Min-fight is not filtered here. The item stays queued and the upload
+        // worker checks its duration immediately before uploading, so Start does
+        // not need to read/parse every log first.
         items.push(MissingBatchItem {
             path: item.path,
             name: item.name,
@@ -421,6 +547,7 @@ fn build_missing_batch(
             modifiedMs: item.modifiedMs,
             status,
             error,
+            check_min_fight: options.check_min_fight,
         });
     }
 
@@ -484,6 +611,7 @@ async fn start_missing_batch(app: AppHandle, items: Vec<MissingBatchItem>) {
             &client,
             std::path::PathBuf::from(&item.path),
             false, // missing batches must honor Min fight seconds
+            item.check_min_fight,
         )
         .await;
         let _ = handle.await;
@@ -497,27 +625,42 @@ pub async fn start_missing_uploads(
 ) -> Result<MissingStartResult, String> {
     let app_handle = app.clone();
     let scan_app = app_handle.clone();
+    let scan_options = MissingScanOptions {
+        exclude_convergences: options.exclude_convergences,
+        // When the user disabled min-fight checking, logs skipped earlier are
+        // eligible again; otherwise keep them hidden so Start does not re-skip them.
+        include_min_fight_skipped: !options.check_min_fight,
+    };
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
-        scan_snapshot_for_app(&scan_app, 0, usize::MAX)
+        scan_snapshot_for_app(&scan_app, 0, usize::MAX, scan_options)
     })
     .await
     .map_err(|e| format!("Missing-log scan failed: {e}"))?
     .map_err(|e| e)?;
 
     let requested = snapshot.missingCount;
-    let cfg = crate::config::load_config(&app_handle);
-    let ready: Vec<MissingLogItem> = snapshot
+    // The scan applies the convergence filter; min-fight is deliberately
+    // not filtered there. Each queued item carries check_min_fight and the
+    // upload worker inspects its duration immediately before uploading, so
+    // Start does not need to read/parse every log first.
+    let items: Vec<MissingBatchItem> = snapshot
         .items
         .into_iter()
         .filter(|item| item.status == MissingStatus::Ready)
+        .map(|item| MissingBatchItem {
+            path: item.path,
+            name: item.name,
+            relativePath: item.relativePath,
+            sizeBytes: item.sizeBytes,
+            modifiedMs: item.modifiedMs,
+            status: MissingBatchStatus::Queued,
+            error: None,
+            check_min_fight: options.check_min_fight,
+        })
         .collect();
-
-    let (items, excluded_convergences, excluded_min_fight) =
-        build_missing_batch(ready, &options, cfg.min_log_seconds);
-    let enqueued = items
-        .iter()
-        .filter(|item| item.status == MissingBatchStatus::Queued)
-        .count() as u32;
+    let enqueued = items.len() as u32;
+    let excluded_convergences = snapshot.excludedConvergences;
+    let excluded_min_fight = snapshot.excludedMinFight;
     let paused = crate::uploader::is_upload_paused();
 
     if enqueued > 0 {
@@ -570,6 +713,34 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn scan_with_options(
+        root: &Path,
+        history: &[&str],
+        queue: &[(&str, &str)],
+        now: u64,
+        stability: u64,
+        offset: usize,
+        limit: usize,
+        options: MissingScanOptions,
+    ) -> MissingLogsSnapshot {
+        let history_set: HashSet<String> = history.iter().map(|p| p.to_string()).collect();
+        let queue_entries: Vec<(String, String)> = queue
+            .iter()
+            .map(|(path, state)| (path.to_string(), state.to_string()))
+            .collect();
+        scan_missing_logs_filtered_sync(
+            root,
+            &history_set,
+            &queue_entries,
+            now,
+            stability,
+            offset,
+            limit,
+            options,
+        )
+        .unwrap()
+    }
+
     fn scan_with(
         root: &Path,
         history: &[&str],
@@ -690,6 +861,62 @@ mod tests {
     }
 
     #[test]
+    fn scan_filters_convergences_but_not_min_fight() {
+        fn minimal_evtc(start_ms: u64, end_ms: u64) -> Vec<u8> {
+            let mut data = vec![0u8; 15];
+            data[0..4].copy_from_slice(b"EVTC");
+            data[12] = 0;
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            let mut start = vec![0u8; 64];
+            start[0..8].copy_from_slice(&start_ms.to_le_bytes());
+            start[54] = 1;
+            let mut end = vec![0u8; 64];
+            end[0..8].copy_from_slice(&end_ms.to_le_bytes());
+            end[54] = 2;
+            data.extend_from_slice(&start);
+            data.extend_from_slice(&end);
+            data
+        }
+
+        let root = temp_dir("scan-filters");
+        fs::create_dir_all(root.join("Zone")).unwrap();
+        fs::create_dir_all(root.join("Convergence Mount Balrior")).unwrap();
+        fs::write(root.join("Zone/long.zevtc"), minimal_evtc(0, 90_000)).unwrap();
+        fs::write(
+            root.join("Convergence Mount Balrior/long.zevtc"),
+            minimal_evtc(0, 90_000),
+        )
+        .unwrap();
+        fs::write(root.join("Zone/short.zevtc"), minimal_evtc(0, 5_000)).unwrap();
+
+        let snapshot = scan_with_options(
+            &root,
+            &[],
+            &[],
+            now_ms(),
+            0,
+            0,
+            100,
+            MissingScanOptions {
+                exclude_convergences: true,
+                include_min_fight_skipped: true,
+            },
+        );
+        assert_eq!(snapshot.missingCount, 2);
+        assert_eq!(snapshot.items.len(), 2);
+        assert!(snapshot.items.iter().any(|i| i.name == "short.zevtc"));
+        assert!(!snapshot
+            .items
+            .iter()
+            .any(|i| i.relativePath.contains("Convergence")));
+        assert_eq!(snapshot.excludedConvergences, 1);
+        // Min-fight is not filtered here; the upload worker checks it in-flight.
+        assert_eq!(snapshot.excludedMinFight, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn missing_root_is_an_error() {
         let root = temp_dir("missing-root");
         let missing = root.join("does-not-exist");
@@ -724,28 +951,18 @@ mod tests {
     }
 
     #[test]
-    fn min_fight_threshold_boundaries() {
-        assert!(min_fight_excluded(Some(11.999), 12.0));
-        assert!(!min_fight_excluded(Some(12.0), 12.0));
-        assert!(min_fight_excluded(Some(1.0), 2.0));
-        assert!(!min_fight_excluded(Some(2.0), 2.0));
-        assert!(!min_fight_excluded(None, 12.0));
-        assert!(!min_fight_excluded(Some(0.0), 12.0));
-    }
-
-    #[test]
     fn missing_start_options_use_camel_case() {
         let options = MissingStartOptions {
             exclude_convergences: true,
-            exclude_min_fight: false,
+            check_min_fight: false,
         };
         let json = serde_json::to_value(&options).unwrap();
         assert_eq!(json["excludeConvergences"], true);
-        assert_eq!(json["excludeMinFight"], false);
+        assert_eq!(json["checkMinFight"], false);
     }
 
     #[test]
-    fn build_missing_batch_excludes_short_logs() {
+    fn build_missing_batch_keeps_short_logs_for_inflight_check() {
         fn minimal_evtc(start_ms: u64, end_ms: u64) -> Vec<u8> {
             // Minimal EVTC: revision 0, no agents/skills, two statechange events
             // (1 = log start, 2 = log end) at the requested timestamps.
@@ -791,31 +1008,38 @@ mod tests {
         ];
         let options = MissingStartOptions {
             exclude_convergences: false,
-            exclude_min_fight: true,
+            check_min_fight: true,
         };
-        let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options, 60.0);
+        let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options);
         assert_eq!(excluded_conv, 0);
-        assert_eq!(excluded_min, 1);
+        assert_eq!(excluded_min, 0);
         assert_eq!(items.len(), 2);
         assert_eq!(
             items
                 .iter()
                 .filter(|item| item.status == MissingBatchStatus::Excluded)
                 .count(),
-            1
+            0
         );
         assert_eq!(
             items
                 .iter()
                 .filter(|item| item.status == MissingBatchStatus::Queued)
                 .count(),
-            1
+            2
         );
-        assert!(items[0]
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("Min fight:"));
+        let short = items
+            .iter()
+            .find(|item| item.name == "short.zevtc")
+            .expect("short log must stay in the batch");
+        assert!(short.check_min_fight);
+        assert!(short.error.is_none());
+        let long = items
+            .iter()
+            .find(|item| item.name == "long.zevtc")
+            .expect("long log must stay in the batch");
+        assert!(long.check_min_fight);
+        assert!(long.error.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -841,9 +1065,9 @@ mod tests {
         ];
         let options = MissingStartOptions {
             exclude_convergences: true,
-            exclude_min_fight: false,
+            check_min_fight: false,
         };
-        let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options, 0.0);
+        let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options);
         assert_eq!(excluded_conv, 1);
         assert_eq!(excluded_min, 0);
         assert_eq!(items.len(), 2);

@@ -4,6 +4,7 @@
 
 mod config;
 mod db;
+mod deletion;
 mod squad_planner;
 mod external;
 mod history_filter;
@@ -1547,7 +1548,8 @@ pub fn run() {
             crate::uploader::retry_upload,
             crate::uploader::get_upload_queue,
             delete_history_log,
-            get_feed,
+                        deletion::delete_history_logs_and_files,
+                        get_feed,
             save_feed,
             delete_history_logs,
             mark_log_deleted,

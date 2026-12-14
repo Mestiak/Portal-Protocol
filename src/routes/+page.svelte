@@ -176,9 +176,11 @@
       arsenite_hp_left: number | null;
     } | null;
     /// Ura CM/LCM health regeneration phase tracking.
-    /// "AHR" = After Health Regeneration (Ura has healed past 1%, no more regen).
-    ura_health_regen?: string;
-  }
+        /// "AHR" = After Health Regeneration (Ura has healed past 1%, no more regen).
+        ura_health_regen?: string;
+        /// Backend diagnostics for failed uploads (HTTP status, cause category, etc.).
+        diagnostics?: any;
+      }
   interface DragonHp {
     key: string;        // stable id, e.g. "jormag"
     name: string;       // display name, e.g. "Jormag"
@@ -437,20 +439,26 @@
           status: MissingStatus;
         }
         interface MissingLogsSnapshot {
-          schemaVersion: number;
-          folderPath: string;
-          folderName: string;
-          totalLogs: number;
-          missingCount: number;
-          readyCount: number;
-          queuedCount: number;
-          activeCount: number;
-          unreadableCount: number;
-          scannedAtMs: number;
-          error: string | null;
-          items: MissingLogItem[];
-          hasMore: boolean;
-        }
+              schemaVersion: number;
+              folderPath: string;
+              folderName: string;
+              totalLogs: number;
+              missingCount: number;
+              readyCount: number;
+              queuedCount: number;
+              activeCount: number;
+              unreadableCount: number;
+              excludedConvergences: number;
+              excludedMinFight: number;
+              scannedAtMs: number;
+              error: string | null;
+              items: MissingLogItem[];
+              hasMore: boolean;
+            }
+            interface MissingScanOptions {
+                      excludeConvergences: boolean;
+                      includeMinFightSkipped: boolean;
+                    }
         interface MissingBatchItem {
           path: string;
           name: string;
@@ -458,12 +466,13 @@
           sizeBytes: number;
           modifiedMs: number;
           status: MissingBatchStatus;
-          error: string | null;
-        }
+                    error: string | null;
+                    checkMinFight?: boolean;
+                  }
         interface MissingStartOptions {
-          excludeConvergences: boolean;
-          excludeMinFight: boolean;
-        }
+                  excludeConvergences: boolean;
+                  checkMinFight: boolean;
+                }
         interface MissingStartResult {
           requested: number;
           enqueued: number;
@@ -501,21 +510,44 @@
         let missingBatchQueued = $derived(missingBatchItems.filter((i) => i.status === "queued").length);
         let missingBatchCompleted = $derived(missingBatchItems.filter((i) => i.status === "completed").length);
         let missingBatchFailed = $derived(missingBatchItems.filter((i) => i.status === "failed").length);
-        let missingBatchExcluded = $derived(missingBatchItems.filter((i) => i.status === "excluded").length);
+                let missingBatchExcluded = $derived(missingBatchItems.filter((i) => i.status === "excluded").length);
+                        let missingBatchLimit = $state(200);
+                        let missingBatchActiveItem = $derived(
+                          missingBatchItems.find((i) => i.status === "uploading" || i.status === "onHold")
+                        );
+                        // Render a capped window with the active upload pinned first. Sorting and
+                        // painting all 3,000+ rows on every status event is what made resume feel
+                        // frozen; the rest stays in memory and pages in on demand.
+                        let missingBatchPage = $derived.by(() => {
+                          const active = missingBatchActiveItem;
+                          const rest = active
+                            ? missingBatchItems.filter((i) => i !== active).slice(0, missingBatchLimit - 1)
+                            : missingBatchItems.slice(0, missingBatchLimit);
+                          return active ? [active, ...rest] : rest;
+                        });
+                        let missingBatchHasMore = $derived(missingBatchItems.length > missingBatchPage.length);
+    let missingSortedSnapshotItems = $derived.by(() => {
+      const rank: Record<MissingStatus, number> = { active: 0, queued: 1, ready: 2 };
+      return [...(missingSnapshot?.items ?? []), ...missingExtraItems].sort(
+        (a, b) => rank[a.status] - rank[b.status] || b.modifiedMs - a.modifiedMs,
+      );
+    });
         let missingBatchActive = $derived(
-          missingBatchItems.some((i) => i.status === "queued" || i.status === "uploading" || i.status === "onHold"),
-        );
+                  missingBatchItems.some((i) => i.status === "queued" || i.status === "uploading" || i.status === "onHold"),
+                );
+                let missingBatchPaused = $derived(uploadPaused && missingBatchUploading === 0);
         let missingBadgeLabel = $derived.by(() => {
           if (missingBatchItems.length === 0) {
             if (missingStartPaused && missingStartPending > 0) return `Queued ${missingStartPending}`;
             return String(missingSnapshot?.readyCount ?? 0);
           }
           if (missingBatchActive) {
-            return missingBatchUploading > 0
-              ? `Uploading ${missingBatchUploading}`
-              : `Queued ${missingBatchQueued}`;
-          }
-          if (missingBatchFailed > 0) return `Failed ${missingBatchFailed}`;
+                      return missingBatchUploading > 0
+                        ? `Uploading ${missingBatchUploading}`
+                        : `Queued ${missingBatchQueued}`;
+                    }
+                    if (missingBatchPaused) return "Paused";
+                    if (missingBatchFailed > 0) return `Failed ${missingBatchFailed}`;
           return `Completed ${missingBatchCompleted}`;
         });
         let missingBadgeVisible = $derived(
@@ -585,29 +617,95 @@
         }
 
         function updateMissingBatchStatus(path: string, status: MissingBatchStatus, error?: string | null) {
-              const idx = missingBatchItems.findIndex((item) => item.path === path);
-              if (idx === -1) return;
-              const current = missingBatchItems[idx];
-              const terminal: MissingBatchStatus[] = ["completed", "failed", "excluded"];
-              const currentTerminal = terminal.includes(current.status);
-              const nextTerminal = terminal.includes(status);
-              // A terminal row is final; do not let a late duplicate/early stage event
-              // move it backwards. Terminal error text still refreshes if it's missing.
-              if (currentTerminal && !nextTerminal) return;
-              missingBatchItems = missingBatchItems.map((item, index) =>
-                index === idx
-                  ? { ...item, status, error: error ?? item.error }
-                  : item,
-              );
-            }
+                      const idx = missingBatchItems.findIndex((item) => item.path === path);
+                      if (idx === -1) return;
+                      const current = missingBatchItems[idx];
+                      const terminal: MissingBatchStatus[] = ["completed", "failed", "excluded"];
+                      const currentTerminal = terminal.includes(current.status);
+                      const nextTerminal = terminal.includes(status);
+                      // A terminal row is final; do not let a late duplicate/early stage event
+                      // move it backwards. Terminal error text still refreshes if it's missing.
+                      if (currentTerminal && !nextTerminal) return;
+                                            const next = missingBatchItems.slice();
+                                            next[idx] = { ...current, status, error: error ?? current.error };
+                                            missingBatchItems = next;
+                                          }
+
+                    // Reconcile batch rows with the live queue and feed/history records.
+                    // Start may enqueue a log and finish it before the frontend replaces the
+                    // batch array, so a row can otherwise stay "Queued" forever and disable
+                    // Start. This is idempotent and only touches rows still in flight.
+                    function syncMissingBatchWithLiveState() {
+                                          const queueByPath = new Map(uploadQueue.map((q) => [q.file_path, q.state]));
+                                          // Build the record indexes once per sync. Looking each batch row up
+                                          // with uploads.find/allHistory.find made every queue event O(batch *
+                                          // uploads), which froze the app while a large missing batch drained.
+                                          const uploadByPath = new Map(uploads.map((u) => [u.file_path, u]));
+                                          const historyByPath = new Map(allHistory.map((h) => [h.file_path, h]));
+                                          let changed = false;
+                                          const next = new Array(missingBatchItems.length);
+                                          for (let i = 0; i < missingBatchItems.length; i++) {
+                                            const item = missingBatchItems[i];
+                                            if (item.status === "completed" || item.status === "failed" || item.status === "excluded") {
+                                              next[i] = item;
+                                              continue;
+                                            }
+                                            const queueState = queueByPath.get(item.path);
+                                            if (queueState === "active") {
+                                              changed = true;
+                                              next[i] = { ...item, status: "uploading" as MissingBatchStatus };
+                                              continue;
+                                            }
+                                            if (queueState === "queued") {
+                                              if (item.status !== "queued") {
+                                                changed = true;
+                                                next[i] = { ...item, status: "queued" as MissingBatchStatus };
+                                              } else {
+                                                next[i] = item;
+                                              }
+                                              continue;
+                                            }
+                                            const record = uploadByPath.get(item.path) ?? historyByPath.get(item.path);
+                                            if (!record) {
+                                              next[i] = item;
+                                              continue;
+                                            }
+                                            if (record.status === "Completed" || record.status === "Duplicate") {
+                                              changed = true;
+                                              next[i] = { ...item, status: "completed" as MissingBatchStatus };
+                                            } else if (record.status === "Failed") {
+                                              changed = true;
+                                              next[i] = { ...item, status: "failed" as MissingBatchStatus, error: record.error_msg ?? null };
+                                            } else if (record.status === "On Hold") {
+                                              changed = true;
+                                              next[i] = { ...item, status: "onHold" as MissingBatchStatus, error: record.error_msg ?? null };
+                                            } else if (record.status === "Skipped") {
+                                              changed = true;
+                                              next[i] = { ...item, status: "excluded" as MissingBatchStatus, error: record.error_msg ?? null };
+                                            } else if (record.status === "Processing" || record.status === "Uploading") {
+                                              changed = true;
+                                              next[i] = { ...item, status: "uploading" as MissingBatchStatus };
+                                            } else {
+                                              next[i] = item;
+                                            }
+                                          }
+                                          if (changed) missingBatchItems = next;
+                                        }
 
     async function refreshMissingLogs(options: { showLoading?: boolean } = {}) {
-      const showLoading = options.showLoading ?? missingModalOpen;
-      const seq = ++missingScanSeq;
-      if (showLoading) missingScanning = true;
+          const showLoading = options.showLoading ?? missingModalOpen;
+          const seq = ++missingScanSeq;
+          missingExtraItems = [];
+          if (showLoading) missingScanning = true;
       try {
-        const snapshot = await invoke<MissingLogsSnapshot>("scan_missing_logs");
-        if (seq !== missingScanSeq) return;
+              const options: MissingScanOptions = {
+                              excludeConvergences: missingExcludeConvergences,
+                              // Skipped logs stay hidden while min-fight checking is on, and
+                              // come back when the user explicitly allows them to upload.
+                              includeMinFightSkipped: !missingExcludeMinFight,
+                            };
+              const snapshot = await invoke<MissingLogsSnapshot>("scan_missing_logs", { options });
+              if (seq !== missingScanSeq) return;
         missingSnapshot = snapshot;
               missingError = snapshot.error ?? "";
       } catch (e) {
@@ -619,20 +717,28 @@
     }
 
     async function showMissingMore() {
-      if (missingLoadingMore || !missingSnapshot || !missingHasMore) return;
-      missingLoadingMore = true;
-      try {
-        const page = await invoke<MissingLogItem[]>("get_missing_logs_page", {
-          offset: missingLoadedCount,
-          limit: 200,
-        });
-        if (page.length > 0) missingExtraItems = [...missingExtraItems, ...page];
-      } catch (e) {
-        missingError = typeof e === "string" ? e : String(e);
-      } finally {
-        missingLoadingMore = false;
-      }
-    }
+          if (missingLoadingMore || !missingSnapshot || !missingHasMore) return;
+          missingLoadingMore = true;
+          try {
+            const page = await invoke<MissingLogItem[]>("get_missing_logs_page", {
+                      offset: missingLoadedCount,
+                      limit: 200,
+                                options: {
+                                  excludeConvergences: missingExcludeConvergences,
+                                },
+                              });
+            if (page.length > 0) missingExtraItems = [...missingExtraItems, ...page];
+          } catch (e) {
+            missingError = typeof e === "string" ? e : String(e);
+          } finally {
+            missingLoadingMore = false;
+          }
+        }
+
+        function showMissingBatchMore() {
+          if (missingLoadingMore) return;
+          missingBatchLimit += 200;
+        }
 
     async function openMissingLogs() {
       missingModalOpen = true;
@@ -661,18 +767,20 @@
 
     async function startMissingUploads() {
           if (missingStarting || missingBatchActive) return;
-          missingStarting = true;
-          missingError = "";
+                    missingStarting = true;
+                              missingError = "";
           try {
             const result = await invoke<MissingStartResult>("start_missing_uploads", {
-              options: {
-                excludeConvergences: missingExcludeConvergences,
-                excludeMinFight: missingExcludeMinFight,
-              },
-            });
+                          options: {
+                            excludeConvergences: missingExcludeConvergences,
+                            checkMinFight: missingExcludeMinFight,
+                          },
+                        });
             if (result.error) missingError = result.error;
-            missingBatchItems = result.items ?? [];
-            missingExtraItems = [];
+            missingBatchLimit = 200;
+                        missingBatchItems = result.items ?? [];
+                                    syncMissingBatchWithLiveState();
+                        missingExtraItems = [];
             missingStartPending = result.enqueued;
             missingStartPaused = result.paused;
             await refreshMissingLogs({ showLoading: false });
@@ -955,7 +1063,7 @@
   getVersion().then((v) => { appVersion = v; }).catch(() => {});
 
   // Elite Insights release version (kept in sync when the bundled EI is bumped).
-  const EI_VERSION = "3.33.1.0";
+  const EI_VERSION = "3.34.0.0";
 
   // Update native window title with version when appVersion changes
   $effect(() => {
@@ -971,30 +1079,37 @@
   type PatchNoteVersion = { version: string; date: string; image?: string; notes: PatchNoteCategory[] };
   const PATCH_NOTES_DATA: PatchNoteVersion[] = [
       {
-        version: "0.9.0",
-        date: "December 2026",
-        notes: [
-          {
-            category: "🧭 Boon Uptime — Provider Icons",
-            items: [
-              {
-                title: "Quickness & Alacrity Icons for Boon Providers",
-                desc: "Open any log card and press Stats, then go to Boon Uptime. Players who generate Quickness or Alacrity now show the matching icon next to their name. Icons are based on outgoing boon generation (at least 20%), so players who only consume boons show nothing, and the icons follow the selected phase. There is no healer distinction: any provider gets the regular Quickness or Alacrity icon."
-              }
-            ]
-          },
-          {
-            category: "💬 Feedback & Requests",
-            items: [
-              { title: "Get in Touch", desc: "Something look wrong, or is there a mechanic you'd like added? DM me on Discord — Mestiak. Bug reports and requests are both welcome." }
-            ]
-          }
-        ]
-      },
-      {
-        version: "0.8.9",
-        date: "December 2026",
-        notes: [
+              version: "0.9.0",
+              date: "December 2026",
+              notes: [
+                {
+                  category: "🧭 Boon Uptime — Provider Icons",
+                  items: [
+                    {
+                      title: "Quickness & Alacrity Icons for Boon Providers",
+                      desc: "Open any log card and press Stats, then go to Boon Uptime. Players who generate Quickness or Alacrity now show the matching icon next to their name. Icons are based on outgoing boon generation (at least 20%), so players who only consume boons show nothing, and the icons follow the selected phase. There is no healer distinction: any provider gets the regular Quickness or Alacrity icon."
+                    }
+                  ]
+                },
+                {
+                  category: "📥 Missing Logs",
+                  items: [
+                    { title: "Scan and Upload Missing Logs", desc: "Open the Uploads tab and press Scan Missing Logs. It finds .evtc/.zevtc files still on disk that are not in History and are not already queued or uploading. You can exclude convergences and choose whether to check Min fight on upload, then press Start missing to upload them in order. Missing logs upload as a sequential batch with pause/resume and per-log status." },
+                    { title: "On Hold When dps.report Is Down", desc: "If dps.report is unavailable, missing-log uploads can be parked On Hold instead of being marked failed or lost. The logs stay in the batch so you can see what happened and recover them when the service is back." }
+                  ]
+                },
+                {
+                  category: "💬 Feedback & Requests",
+                  items: [
+                    { title: "Get in Touch", desc: "Something look wrong, or is there a mechanic you'd like added? DM me on Discord — Mestiak. Bug reports and requests are both welcome." }
+                  ]
+                }
+              ]
+            },
+            {
+              version: "0.8.9",
+              date: "December 2026",
+              notes: [
           {
             category: "✨ New Encounter",
           items: [
@@ -2108,21 +2223,10 @@
   let desktop_notifications = $state(true);
   let prefersReducedMotion = $state(false);
   onMount(() => {
-    prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  });
+      prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    });
 
-  // Exit transition for uploading log cards that have resolved (vanish animation).
-  function resolveVanish(_node: HTMLElement, params: { duration: number }) {
-    return {
-      duration: params.duration,
-      css: (t: number) => `opacity: ${t}; transform: scale(${0.95 + 0.05 * t});`,
-      fallback: (node: HTMLElement, _params: { duration: number }) => {
-        node.style.opacity = "0";
-        node.style.transform = "scale(0.95)";
-      },
-    };
-  }
-  const CONVERGENCE_BOSSES = new Set([
+    const CONVERGENCE_BOSSES = new Set([
     "sorrow", "demonknight", "dreadwing", "hellsister", "umbriel",
     "greer", "greerthebightbringer", "greertheblightbringer", "decima", "decimathestormsinger", "ura", "urathesteamshrieker",
     "convergenceouternayos", "convergencemountbalrior"
@@ -2429,8 +2533,7 @@
   let wingCollapsed = $state<Record<number, boolean>>({});
   let categoryCollapsed = $state<Record<string, boolean>>({});
   let showAllUploads = $state(false);
-  let wasResolving = $state<Set<string>>(new Set());
-  let copyFeedback = $state("");
+    let copyFeedback = $state("");
   let isOnline = $state(true);
   let uploads = $state<UploadRecord[]>([]);
   // Hard cap on in-memory Feed entries so the array can't grow unbounded
@@ -2730,7 +2833,7 @@
     // though local metadata (and local_fallback) can be present earlier. This
     // prevents the stepper from showing a green Resolved check while still
     // Uploading/Parsing.
-    const TERMINAL = ["Processing", "Completed", "Duplicate", "Failed", "On Hold", "Off Hold"];
+    const TERMINAL = ["Completed", "Failed", "On Hold", "Off Hold"];
     // Parallel pipeline: Parsing and Uploading can both be active simultaneously
     if (log.status !== "On Hold" && log.ei_done != null && log.upload_done != null) {
       if (log.ei_done === false && log.upload_done === false) {
@@ -2759,13 +2862,29 @@
     return stages;
   }
 
-  // Show the cloud placeholder only while the EVTC hasn't been parsed yet
-  // (i.e. boss_name is absent). Once the local parser emits boss_name at the
-  // "Parsing" stage, switch to the real boss icon so the full card context
-  // (icon + name + HP% + mode badge) is visible during the upload pipeline.
-  function isReadingLog(log: any): boolean {
-    return !log.boss_name;
-  }
+  // Statuses where the log is still working on the report and must not show
+    // the full action row (Stats/Open/View Report/etc.). Completed/Failed/On Hold
+    // are resolved and get the full actions.
+    const RESOLVING_STATUSES = new Set([
+      "Queued",
+      "Reading",
+      "Parsing",
+      "Uploading",
+      "Processing",
+      "Duplicate",
+    ]);
+
+    function isResolvingLog(log: any): boolean {
+      return RESOLVING_STATUSES.has(log.status);
+    }
+
+    // Show the cloud placeholder only while the EVTC hasn't been parsed yet
+    // (i.e. boss_name is absent). Once the local parser emits boss_name at the
+    // "Parsing" stage, switch to the real boss icon so the full card context
+    // (icon + name + HP% + mode badge) is visible during the upload pipeline.
+    function isReadingLog(log: any): boolean {
+      return !log.boss_name;
+    }
 
   // True kill: dps.report verdict OR local dead-boss scrape (0% boundary).
   function isKillParse(log: any): boolean {
@@ -3564,7 +3683,7 @@
 
   // ─── Session / History State ─────────────────────────────────────────
   let sessions = $state<SavedSession[]>([]);
-  let activeSessionId = $state<string | null>(null);
+    let activeSessionId = $state<string | null>(null);
   let sessionTip = $state<{ show: boolean; name: string; top: number; left: number }>({ show: false, name: '', top: 0, left: 0 });
   let subFolderId = $state<string | null>(null);
 
@@ -4065,20 +4184,33 @@
   }
 
   // Create a new Folder from the Folders-tab modal, then close the modal.
-  function createSession(): string | null {
-    if (!newSessionName.trim()) return null;
-    const newSession: SavedSession = {
-      id: crypto.randomUUID(),
-      name: newSessionName.trim().substring(0, 32),
-      color: newSessionColor,
-      logs: []
-    };
-    sessions = [...sessions, newSession];
-    newSessionName = "";
-    persistConfig();
-    newFolderModalOpen = false;
-    return newSession.id;
-  }
+    // If the in-memory list is empty but disk has folders, reload before writing
+    // so a failed/stale hydration cannot replace the folder list with one entry.
+    async function createSession(): Promise<string | null> {
+      if (!newSessionName.trim()) return null;
+      if (sessions.length === 0) {
+        const cfg: any = await invoke("get_config");
+        const diskSessions: any[] = Array.isArray(cfg?.sessions) ? cfg.sessions : [];
+        if (diskSessions.length > 0) {
+          await loadConfig(true);
+          if (sessions.length === 0) {
+            showToast("Could not load existing folders. Nothing was created.", "default");
+            return null;
+          }
+        }
+      }
+      const newSession: SavedSession = {
+        id: crypto.randomUUID(),
+        name: newSessionName.trim().substring(0, 32),
+        color: newSessionColor,
+        logs: []
+      };
+      sessions = [...sessions, newSession];
+      newSessionName = "";
+      persistConfig();
+      newFolderModalOpen = false;
+      return newSession.id;
+    }
 
   function deleteSession(id: string) {
     sessions = sessions.filter(s => s.id !== id);
@@ -4351,27 +4483,134 @@
     for (const fp of paths) enqueueDpsRetry(fp);
   }
 
-  async function deleteHistoryLog(filePath: string) {
-    deletingLogPaths.add(filePath);
-    deletingLogPaths = new Set(deletingLogPaths);
-    // HISTORY-ONLY delete: drop from History stores immediately; Svelte's
-    // out:slide animates the card removal. Must NOT touch Uploads Feed/Folders.
-    allHistory = allHistory.filter(u => u.file_path !== filePath);
-    filteredHistory = filteredHistory.filter(u => u.file_path !== filePath);
-    if (historyFilteredTotal > 0) historyFilteredTotal--;
-    const nextSelected = new Set(selectedLogs);
-    nextSelected.delete(filePath);
-    selectedLogs = nextSelected;
-    try {
-      await invoke("delete_history_log", { filePath });
-    } catch (err) {
-      console.error("Failed to delete log from history:", err);
+  // A Failed log is a safe file+History deletion only when it has no dps.report
+  // URL (no valid report to keep) and the error says EI or dps.report could not
+  // parse/reject the file. Rate limits, server outages, offline/network errors,
+  // locked files and auth failures are retryable and stay in History.
+  function isUnparseableFailedLog(log: UploadRecord): boolean {
+    if (log.status !== "Failed") return false;
+    if (log.url) return false;
+
+    const diag = log.diagnostics ?? {};
+    const status = diag.upload_response_status;
+    if (typeof status === "number") {
+      if (status === 400 || status === 413 || status === 422) return true;
+      if (status === 401 || status === 403 || status === 408 || status === 429 || status >= 500) return false;
+      return false;
     }
-    deletingLogPaths.delete(filePath);
-    deletingLogPaths = new Set(deletingLogPaths);
+
+    const text = `${log.error_msg ?? ""} ${diag.likely_cause ?? ""}`.toLowerCase();
+    if (/rate\s*limit|too many requests|server (is )?down|service (is )?unavailable|network error|offline|timeout|timed out|temporarily|try again|connection (refused|reset)|locked|in use|permission denied|access denied/i.test(text)) {
+      return false;
+    }
+    return /parse|truncated|invalid file|not a valid evtc|rejected file|too small|suspiciously small|no targets|no active players|bad request|file too large|no html|empty log|no log data|corrupt|elite insights|ei (could not|failed|error)/i.test(text);
   }
 
-  // Caps the in-RAM working set so a huge history can't blow up memory or make
+  let unparseableFailedLogs = $derived(allHistory.filter(isUnparseableFailedLog));
+
+  async function deleteHistoryLog(filePath: string) {
+      deletingLogPaths.add(filePath);
+      deletingLogPaths = new Set(deletingLogPaths);
+      // HISTORY-ONLY delete: drop from History stores immediately; Svelte's
+      // out:slide animates the card removal. Must NOT touch Uploads Feed/Folders.
+      allHistory = allHistory.filter(u => u.file_path !== filePath);
+      filteredHistory = filteredHistory.filter(u => u.file_path !== filePath);
+      if (historyFilteredTotal > 0) historyFilteredTotal--;
+      const nextSelected = new Set(selectedLogs);
+      nextSelected.delete(filePath);
+      selectedLogs = nextSelected;
+      try {
+        await invoke("delete_history_log", { filePath });
+      } catch (err) {
+        console.error("Failed to delete log from history:", err);
+      }
+      deletingLogPaths.delete(filePath);
+            deletingLogPaths = new Set(deletingLogPaths);
+          }
+
+        // Delete a Failed log plus its source file. Only offered for logs that
+        // EI/dps.report could not parse or reject and that have no report link.
+        async function deleteHistoryLogAndFile(log: UploadRecord) {
+          if (!isUnparseableFailedLog(log)) return;
+          deletingLogPaths.add(log.file_path);
+          deletingLogPaths = new Set(deletingLogPaths);
+          try {
+            const result = await invoke("delete_history_logs_and_files", {
+              filePaths: [log.file_path],
+            }) as any;
+            if (result.historyRemoved > 0) {
+              removeDeletedLogsFromFeed([log.file_path]);
+              allHistory = allHistory.filter(u => u.file_path !== log.file_path);
+              filteredHistory = filteredHistory.filter(u => u.file_path !== log.file_path);
+              if (historyFilteredTotal > 0) historyFilteredTotal--;
+              const nextSelected = new Set(selectedLogs);
+              nextSelected.delete(log.file_path);
+              selectedLogs = nextSelected;
+              showToast(`Deleted "${log.file_name}" and its log file.`, "success");
+            } else {
+              showToast("Nothing was deleted; the log was not found in History.", "default");
+            }
+            if (result.errors?.length) {
+              showToast(`Some cleanup steps failed: ${result.errors.join(" ")}`, "default");
+            }
+          } catch (err) {
+            console.error("Failed to delete log and file:", err);
+            showToast(`Delete failed: ${err}`, "default");
+          }
+          deletingLogPaths.delete(log.file_path);
+          deletingLogPaths = new Set(deletingLogPaths);
+        }
+
+        async function deleteUnparseableFailedLogs() {
+          const targets = unparseableFailedLogs;
+          if (targets.length === 0) return;
+          const paths = targets.map((t) => t.file_path);
+          openConfirm(
+            "Delete unparseable failed logs?",
+            `${targets.length} failed log(s) that EI/dps.report could not parse or reject will be removed from History and their log files deleted from disk. Logs with report links or retryable errors are not included. This cannot be undone.`,
+            async () => {
+              try {
+                const result = await invoke("delete_history_logs_and_files", {
+                  filePaths: paths,
+                }) as any;
+                if (result.historyRemoved > 0) {
+                  removeDeletedLogsFromFeed(paths);
+                  allHistory = allHistory.filter(u => !paths.includes(u.file_path));
+                  filteredHistory = filteredHistory.filter(u => !paths.includes(u.file_path));
+                  if (historyFilteredTotal > 0) {
+                    historyFilteredTotal = Math.max(0, historyFilteredTotal - result.historyRemoved);
+                  }
+                  const nextSelected = new Set(selectedLogs);
+                  paths.forEach((p) => nextSelected.delete(p));
+                  selectedLogs = nextSelected;
+                }
+                const message =
+                  result.historyRemoved > 0
+                    ? `Deleted ${result.historyRemoved} unparseable log(s).${result.errors?.length ? ` Warnings: ${result.errors.join(" ")}` : ""}`
+                    : "Nothing was deleted.";
+                showToast(message, result.historyRemoved > 0 && !result.errors?.length ? "success" : "default");
+              } catch (err) {
+                console.error("Failed to delete unparseable logs:", err);
+                showToast(`Delete failed: ${err}`, "default");
+              }
+            }
+          );
+        }
+
+  // Remove deleted logs from the live Uploads Feed. History is already gone
+    // after a successful backend call. Folder entries are intentionally left
+    // untouched: deleting from History is the primary cleanup, and error logs
+    // saved into a Folder are rare enough that a stale folder entry is acceptable.
+    function removeDeletedLogsFromFeed(paths: string[]) {
+      if (paths.length === 0) return;
+      const pathSet = new Set(paths);
+      uploads = uploads.filter(u => !pathSet.has(u.file_path));
+      persistFeed();
+      for (const p of paths) deletedPaths.add(p);
+      deletedPaths = new Set(deletedPaths);
+    }
+
+        // Caps the in-RAM working set so a huge history can't blow up memory or make
   // every filter change an O(n) sweep over tens of thousands of records. For
   // normal history sizes (hundreds–low thousands) this is invisible — we still
   // load everything. Only when history exceeds the cap do we keep the most
@@ -4444,9 +4683,10 @@
 
   let groupedFeed = $derived.by(() => {
     const items: FeedItem[] = [];
-    // Only resolved logs (with boss_name and non-Uploading status) go into the feed groups.
-    // Uploading logs are rendered separately as floating stepper cards above the feed.
-    const resolvedLogs = filteredUploads.filter(l => l.status !== "Uploading" && l.boss_name);
+    // Only resolved logs (with boss_name and non-resolving status) go into the feed groups.
+        // Resolving logs (including Processing/Duplicate) live only in the floating stepper,
+        // so a log is never shown twice while it is still working on the report.
+        const resolvedLogs = filteredUploads.filter(l => !isResolvingLog(l) && l.boss_name);
     const onHoldLogs = resolvedLogs.filter(l => l.status === "On Hold");
     const otherLogs = resolvedLogs.filter(l => l.status !== "On Hold");
     // Create a dedicated "On Hold uploads" group
@@ -4509,8 +4749,10 @@
     return items;
   });
 
-  // Uploading logs rendered as floating stepper cards above the feed.
-  let uploadingLogs = $derived(filteredUploads.filter(l => l.status === "Uploading" || !l.boss_name || wasResolving.has(l.file_path)));
+  // Only genuinely resolving logs belong in the floating stepper. Completed
+    // logs must leave the stepper immediately; keeping them here (with full
+    // action buttons) is what made finished logs pile up in the stepper view.
+    let uploadingLogs = $derived(filteredUploads.filter((l) => isResolvingLog(l)));
   let visibleUploads = $derived(showAllUploads ? uploadingLogs : uploadingLogs.slice(0, 2));
   let hiddenUploadCount = $derived(uploadingLogs.length > 2 ? uploadingLogs.length - 2 : 0);
 
@@ -4798,11 +5040,15 @@
     let disposed = false;
 
     const refreshMissingDebounced = () => {
-      if (missingRefreshTimer) clearTimeout(missingRefreshTimer);
-      missingRefreshTimer = setTimeout(() => {
-        void refreshMissingLogs({ showLoading: false });
-      }, 1200);
-    };
+          // Don't rescan the whole log folder on every queue event. Only do it while
+          // the Missed logs modal is open and the batch is not actively draining;
+          // otherwise a large batch can trigger a disk scan every ~1.2s and stall the UI.
+          if (!missingModalOpen || missingStarting || missingBatchActive) return;
+          if (missingRefreshTimer) clearTimeout(missingRefreshTimer);
+          missingRefreshTimer = setTimeout(() => {
+            void refreshMissingLogs({ showLoading: false });
+          }, 1200);
+        };
     const handleMissingFocus = () => refreshMissingDebounced();
 
     window.addEventListener("focus", handleMissingFocus, false);
@@ -4986,21 +5232,10 @@
           }
         }
         if (r.status === "Completed" && !wasCompleted) {
-          playSuccessSound();
-          showDesktopNotification(r);
-        }
-        // Tag the float card for the vanish animation so it stays visible
-        // long enough for @keyframes resolve-vanish to play before removal.
-        if (r.status === "Completed" && !wasCompleted && !wasResolving.has(r.file_path)) {
-          wasResolving.add(r.file_path);
-          wasResolving = new Set(wasResolving);
-          const animMs = prefersReducedMotion ? 0 : 350;
-          setTimeout(() => {
-            wasResolving.delete(r.file_path);
-            wasResolving = new Set(wasResolving);
-          }, animMs);
-        }
-      });
+                  playSuccessSound();
+                  showDesktopNotification(r);
+                }
+              });
 
       const appWindow = getCurrentWindow();
       unlistenDrag = await appWindow.onDragDropEvent((event) => {
@@ -5064,11 +5299,12 @@
             }
             if (pendingSkipped > 0) {
               const name = pendingSkippedNames[0];
-              const msg = pendingSkipped === 1
-                ? (name && name.length <= 60
-                  ? `Skipped: ${name} — already in this app's history`
-                  : "Skipped 1 log — already in this app's history")
-                : `Skipped ${pendingSkipped} logs — already in this app's history`;
+              const msg =
+                              pendingSkipped === 1
+                                ? name && name.length <= 60
+                                  ? `Skipped: ${name} — see queue`
+                                  : "Skipped 1 log — see queue"
+                                : `Skipped ${pendingSkipped} logs — see queue`;
               parts.push(msg);
             }
             showToast(parts.join(" · "), pendingSkipped > 0 ? "default" : "success");
@@ -5095,7 +5331,8 @@
                 if (batchChanged) missingBatchItems = nextBatchItems;
 
         uploadQueue = newItems;
-                uploadPaused = event.payload.paused ?? false;
+                        syncMissingBatchWithLiveState();
+                        uploadPaused = event.payload.paused ?? false;
                 refreshMissingDebounced();
               });
 
@@ -5808,9 +6045,9 @@ async function testWebhook(wh: any) {
       applyFont(app_font);
       sidebarOpen = config.app_sidebar_open ?? true;
       sessions = (config.sessions ?? []).map((s: any) => ({
-        ...s,
-        subfolders: s.subfolders ?? []
-      }));
+              ...s,
+              subfolders: s.subfolders ?? []
+            }));
 
       gw2_accounts = config.gw2_accounts ?? [];
       if (silentHydrate) {
@@ -6595,7 +6832,7 @@ async function testWebhook(wh: any) {
         </div>
       {/if}
       <div class="log-meta">
-        {#if (log.status === "Parsing" || log.status === "Uploading" || log.status === "Reading" || log.status === "Queued") && log.status !== "On Hold"}
+        {#if isResolvingLog(log)}
           <!-- Stage stepper: one honest indicator of pipeline position -->
           <div class="stage-stepper">
             {#each uploadStageList(log) as st, i}
@@ -6792,7 +7029,7 @@ async function testWebhook(wh: any) {
 
 {#snippet logFooter(log: any, onDelete: () => void)}
 <div class="log-footer">
-  {#if log.status === "Uploading" || isReadingLog(log)}
+  {#if isResolvingLog(log)}
     <div class="cancel-btn-row">
       <div class="custom-tooltip-container">
         <button class="action-btn secondary-action-btn" title="Cancel upload" onclick={(e) => { e.stopPropagation(); deleteLogRecord(log.file_path); }}>
@@ -6802,7 +7039,7 @@ async function testWebhook(wh: any) {
       </div>
     </div>
   {/if}
-  {#if !(log.status === "Queued" || log.status === "Reading" || log.status === "Parsing" || log.status === "Uploading" || isReadingLog(log))}
+  {#if !isResolvingLog(log)}
   <div class="log-actions-row">
     <!-- Primary Action 1: Stats Modal -->
     <div class="custom-tooltip-container">
@@ -6967,9 +7204,15 @@ async function testWebhook(wh: any) {
 
           <div class="card-dropdown-divider"></div>
 
-          <button class="card-dropdown-item danger" title="Delete log from history" onclick={() => { activeMenuCard = null; onDelete(); }}>
-            <i class="fa-solid fa-trash-can"></i> Delete Log
-          </button>
+          {#if log.status === "Failed" && isUnparseableFailedLog(log)}
+                      <button class="card-dropdown-item danger" title="Delete log from history and delete its file" onclick={() => { activeMenuCard = null; deleteHistoryLogAndFile(log); }}>
+                        <i class="fa-solid fa-trash-can"></i> Delete Log &amp; File
+                      </button>
+                    {/if}
+
+                    <button class="card-dropdown-item danger" title="Delete log from history" onclick={() => { activeMenuCard = null; onDelete(); }}>
+                      <i class="fa-solid fa-trash-can"></i> Delete Log
+                    </button>
         </div>
       {/if}
     </div>
@@ -7631,7 +7874,7 @@ async function testWebhook(wh: any) {
               {#each visibleUploads as log (log.file_path)}
                 {@const id = cardId(log)}
                 {@const isExpanded = !!expanded[id]}
-                <div class="float-card card uploading" class:float-card-resolving={wasResolving.has(log.file_path)} style="position: relative;" in:fade={{ duration: prefersReducedMotion ? 0 : 200 }} out:resolveVanish={{ duration: prefersReducedMotion ? 0 : 350 }}>
+                <div class="float-card card uploading" style="position: relative;" in:fade={{ duration: prefersReducedMotion ? 0 : 200 }}>
                   <div class="upload-progress-top"></div>
                   <button class="log-header" onclick={() => toggleExpand(id)}>
                     <div
@@ -7915,9 +8158,12 @@ async function testWebhook(wh: any) {
         />
         <div>
           <button class="action-btn btn-delete" onclick={() => copyAllLinks(filteredHistory)} title="Copy every uploaded link in history">
-            <i class="fa-solid fa-copy" style="margin-right: 4px;"></i> Copy All Links
-          </button>
-          <button class="action-btn btn-delete" style="font-size: 11px; padding: 6px 12px; margin-left: 8px;" onclick={clearAllHistory}>
+                      <i class="fa-solid fa-copy" style="margin-right: 4px;"></i> Copy All Links
+                    </button>
+                    <button class="action-btn btn-delete" style="font-size: 11px; padding: 6px 12px; margin-left: 8px;" disabled={unparseableFailedLogs.length === 0} onclick={deleteUnparseableFailedLogs} title="Delete failed logs that EI/dps.report cannot parse or reject, including their files">
+                      <i class="fa-solid fa-trash-can" style="margin-right: 4px;"></i> Delete Unparseable Failed Logs ({unparseableFailedLogs.length})
+                    </button>
+                    <button class="action-btn btn-delete" style="font-size: 11px; padding: 6px 12px; margin-left: 8px;" onclick={clearAllHistory}>
             <i class="fa-solid fa-trash-can" style="margin-right: 4px;"></i> Clear All History
           </button>
         </div>
@@ -9104,10 +9350,10 @@ async function testWebhook(wh: any) {
                 <div class="queue-row queue-{q.state}" transition:fly={{ x: -8, duration: prefersReducedMotion ? 0 : 150 }}>
                   <i class="fa-solid {q.state === 'active' ? 'fa-spinner fa-spin' : q.state === 'done' ? 'fa-check' : q.state === 'skipped' ? 'fa-ban' : 'fa-clock'} queue-row-icon"></i>
                   <div class="queue-row-main">
-                    <span class="queue-row-name" title={q.state === 'skipped' ? "Already in this app's history — no re-upload needed" : q.file_name}>{q.file_name}</span>
-                    {#if q.state === 'skipped'}
-                      <span class="queue-row-reason">Already in this app's history</span>
-                    {/if}
+                    <span class="queue-row-name" title={q.state === 'skipped' ? "Skipped — already in History or filtered by min-fight (no re-upload needed)" : q.file_name}>{q.file_name}</span>
+                                        {#if q.state === 'skipped'}
+                                                              <span class="queue-row-reason">Skipped — History or min-fight</span>
+                                                            {/if}
                   </div>
                   <span class="queue-row-state">{q.state === 'active' ? 'Uploading' : q.state === 'done' ? 'Done' : q.state === 'skipped' ? 'Skipped' : 'Queued'}</span>
                   {#if q.state !== 'done' && q.state !== 'skipped'}
@@ -9518,7 +9764,7 @@ async function testWebhook(wh: any) {
               placeholder="Folder name…"
               maxlength="32"
               use:focusOnMount
-              onkeydown={(e) => { if (e.key === "Enter" && newSessionName.trim()) { const id = createSession(); creatingNewFolderInPicker = false; if (id) pm.onPick(id); } }}
+              onkeydown={async (e) => { if (e.key === "Enter" && newSessionName.trim()) { const id = await createSession(); creatingNewFolderInPicker = false; if (id) pm.onPick(id); } }}
             />
             <span class="session-meta-label">Color</span>
             {@render colorDotPicker({ label: "Folder color", selected: newSessionColor, onSelect: (hex) => newSessionColor = hex, onCustom: (hex) => newSessionColor = hex })}
@@ -9526,7 +9772,7 @@ async function testWebhook(wh: any) {
               <button
                 class="creator-btn confirm"
                 disabled={!newSessionName.trim()}
-                onclick={() => { const id = createSession(); creatingNewFolderInPicker = false; if (id) pm.onPick(id); }}
+                onclick={async () => { const id = await createSession(); creatingNewFolderInPicker = false; if (id) pm.onPick(id); }}
               >Create</button>
               <button class="creator-btn cancel" onclick={() => { creatingNewFolderInPicker = false; newSessionName = ""; }}>Cancel</button>
             </div>
@@ -10050,12 +10296,26 @@ async function testWebhook(wh: any) {
               <span>Scanning the log folder for missed logs…</span>
             </div>
           {:else if missingSnapshot.missingCount === 0}
-            <div class="missing-empty">
-              <i class="fa-solid fa-circle-check"></i>
-              <strong>No missed logs</strong>
-              <span>Every stable log in {missingSnapshot.folderName} is already in History or queued.</span>
-            </div>
-          {:else}
+                      <div class="missing-empty">
+                        <i class="fa-solid fa-circle-check"></i>
+                        {#if missingSnapshot.excludedConvergences > 0 || missingSnapshot.excludedMinFight > 0}
+                          <strong>No logs to upload with current filters</strong>
+                          <span>
+                            {#if missingSnapshot.excludedConvergences > 0}
+                              {missingSnapshot.excludedConvergences} convergence log{missingSnapshot.excludedConvergences === 1 ? "" : "s"}
+                              {missingSnapshot.excludedConvergences === 1 ? "is" : "are"} hidden by the Exclude Convergences filter.
+                            {/if}
+                            {#if missingSnapshot.excludedMinFight > 0}
+                              {#if missingSnapshot.excludedConvergences > 0}<br />{/if}
+                              {missingSnapshot.excludedMinFight} short log{missingSnapshot.excludedMinFight === 1 ? "" : "s"} hidden while min-fight check is on.
+                            {/if}
+                          </span>
+                        {:else}
+                          <strong>No missed logs</strong>
+                          <span>Every stable log in {missingSnapshot.folderName} is already in History or queued.</span>
+                        {/if}
+                      </div>
+                    {:else}
             <div class="missing-summary">
               <div class="missing-folder">
                 <i class="fa-solid fa-folder"></i>
@@ -10066,28 +10326,39 @@ async function testWebhook(wh: any) {
               </div>
               <div class="missing-stats">
                 <span><strong>{missingSnapshot.missingCount}</strong> missed</span>
-                <span><strong>{missingSnapshot.readyCount}</strong> ready</span>
-                <span><strong>{missingSnapshot.queuedCount + missingSnapshot.activeCount}</strong> pending</span>
-                <span><strong>{missingSnapshot.totalLogs}</strong> total logs</span>
+                                <span><strong>{missingSnapshot.readyCount}</strong> ready</span>
+                                <span><strong>{missingSnapshot.queuedCount + missingSnapshot.activeCount}</strong> pending</span>
+                                <span><strong>{missingSnapshot.excludedConvergences + missingSnapshot.excludedMinFight}</strong> excluded</span>
+                                <span><strong>{missingSnapshot.totalLogs}</strong> total logs</span>
                               </div>
                             </div>
 
                             <div class="missing-filters">
                               <label class="missing-filter">
                                 <input
-                                  type="checkbox"
-                                  bind:checked={missingExcludeConvergences}
-                                  disabled={missingBatchActive || missingStarting}
-                                />
+                                                                  type="checkbox"
+                                                                  bind:checked={missingExcludeConvergences}
+                                                                  disabled={missingBatchActive || missingStarting}
+                                                                  onchange={() => {
+                                                                    if (missingSnapshot && !missingStarting && !missingBatchActive) {
+                                                                      refreshMissingLogs({ showLoading: false });
+                                                                    }
+                                                                  }}
+                                                                />
                                 <span>Exclude Convergences</span>
                               </label>
                               <label class="missing-filter">
                                 <input
-                                  type="checkbox"
-                                  bind:checked={missingExcludeMinFight}
-                                  disabled={missingBatchActive || missingStarting || min_log_seconds <= 0}
-                                />
-                                <span>Exclude min-fight logs</span>
+                                                                  type="checkbox"
+                                                                  bind:checked={missingExcludeMinFight}
+                                                                  disabled={missingBatchActive || missingStarting || min_log_seconds <= 0}
+                                                                  onchange={() => {
+                                                                    if (missingSnapshot && !missingStarting && !missingBatchActive) {
+                                                                      refreshMissingLogs({ showLoading: false });
+                                                                    }
+                                                                  }}
+                                                                />
+                                <span>Check min-fight on upload</span>
                               </label>
                               {#if min_log_seconds <= 0}
                                 <span class="missing-filter-hint">Set Min fight seconds in Settings to enable this.</span>
@@ -10100,19 +10371,20 @@ async function testWebhook(wh: any) {
                                   <strong>{missingBatchUploading}</strong> uploading ·
                                   <strong>{missingBatchCompleted}</strong> completed ·
                                   <strong>{missingBatchFailed}</strong> failed ·
-                                  <strong>{missingBatchExcluded}</strong> excluded
+                                                                    <strong>{missingBatchExcluded}</strong> excluded
                                 </span>
                                 {#if missingBatchActive}
-                                  <span class="missing-batch-paused">
-                                    <i class="fa-solid fa-pause"></i> Paused or waiting on the current upload
-                                  </span>
-                                {/if}
+                                                                  <span class="missing-batch-paused">
+                                                                    <i class="fa-solid {missingBatchPaused ? 'fa-pause' : 'fa-hourglass-half'}"></i>
+                                                                    {missingBatchPaused ? "Uploads paused — resume to continue" : "Paused or waiting on the current upload"}
+                                                                  </span>
+                                                                {/if}
                               </div>
                             {/if}
 
                             <div class="missing-list" aria-live="polite">
                                                           {#if missingBatchItems.length > 0}
-                                                            {#each missingBatchItems as item (item.path)}
+                                                            {#each missingBatchPage as item (item.path)}
                                                               <div
                                                                 class="missing-row"
                                                                 class:is-pending={item.status === "queued" || item.status === "uploading" || item.status === "onHold"}
@@ -10135,7 +10407,7 @@ async function testWebhook(wh: any) {
                                                               </div>
                                                             {/each}
                                                           {:else if missingSnapshot}
-                                                            {#each [...missingSnapshot.items, ...missingExtraItems] as item (item.path)}
+                                                            {#each missingSortedSnapshotItems as item (item.path)}
                                                               <div class="missing-row" class:is-pending={item.status !== "ready"}>
                                                                 <i class="fa-solid {item.status === 'ready' ? 'fa-circle-dot' : 'fa-hourglass-half'}"></i>
                                                                 <div class="missing-row-main">
@@ -10154,19 +10426,28 @@ async function testWebhook(wh: any) {
                                                           {/if}
                                                         </div>
 
-            {#if missingHasMore}
-              <div class="missing-more">
-                <button type="button" class="missing-modal-btn" onclick={showMissingMore} disabled={missingLoadingMore}>
-                  <i class="fa-solid {missingLoadingMore ? 'fa-spinner fa-spin' : 'fa-list'}"></i>
-                  {missingLoadingMore ? "Loading…" : `Show ${Math.min(200, missingSnapshot.missingCount - missingLoadedCount)} more`}
-                </button>
-              </div>
-            {:else if missingSnapshot.unreadableCount > 0}
-              <p class="missing-warning">
-                <i class="fa-solid fa-circle-info"></i>
-                {missingSnapshot.unreadableCount} file(s) could not be read during the scan.
-              </p>
-            {/if}
+            {#if missingBatchItems.length > 0}
+                                          {#if missingBatchHasMore}
+                                            <div class="missing-more">
+                                              <button type="button" class="missing-modal-btn" onclick={showMissingBatchMore} disabled={missingLoadingMore}>
+                                                <i class="fa-solid {missingLoadingMore ? 'fa-spinner fa-spin' : 'fa-list'}"></i>
+                                                {missingLoadingMore ? "Loading…" : `Show ${Math.min(200, missingBatchItems.length - missingBatchPage.length)} more`}
+                                              </button>
+                                            </div>
+                                          {/if}
+                                        {:else if missingHasMore}
+                                          <div class="missing-more">
+                                            <button type="button" class="missing-modal-btn" onclick={showMissingMore} disabled={missingLoadingMore}>
+                                              <i class="fa-solid {missingLoadingMore ? 'fa-spinner fa-spin' : 'fa-list'}"></i>
+                                              {missingLoadingMore ? "Loading…" : `Show ${Math.min(200, missingSnapshot.missingCount - missingLoadedCount)} more`}
+                                            </button>
+                                          </div>
+                                        {:else if missingSnapshot.unreadableCount > 0}
+                                          <p class="missing-warning">
+                                            <i class="fa-solid fa-circle-info"></i>
+                                            {missingSnapshot.unreadableCount} file(s) could not be read during the scan.
+                                          </p>
+                                        {/if}
           {/if}
         </div>
 
@@ -10177,21 +10458,33 @@ async function testWebhook(wh: any) {
             onclick={startMissingUploads}
             disabled={missingScanning || missingStarting || missingBatchActive || !missingSnapshot || missingSnapshot.readyCount === 0}
                       >
-                        <i class="fa-solid {missingStarting ? 'fa-spinner fa-spin' : 'fa-play'}"></i>
-                        {missingBatchActive ? "Uploading…" : missingStarting ? "Starting…" : "Start missing"}
-                      </button>
-          {#if uploadPaused}
-            <button type="button" class="missing-secondary-btn" onclick={resumeMissingUploads}>
-              <i class="fa-solid fa-play"></i> Resume uploads
-            </button>
-          {:else}
-            <button type="button" class="missing-secondary-btn" onclick={pauseMissingUploads} disabled={missingScanning}>
-              <i class="fa-solid fa-pause"></i> Pause uploads
-            </button>
-          {/if}
-          <span class="missing-foot-note">
-            Start uses manual uploads (bypasses the minimum log-age wait). Pending logs stay in the queue drawer.
-          </span>
+                        <i class="fa-solid {missingStarting ? 'fa-spinner fa-spin' : missingBatchPaused ? 'fa-pause' : 'fa-play'}"></i>
+                                                                        {missingBatchPaused
+                                                                          ? "Paused"
+                                                                          : missingBatchActive
+                                                                            ? "Uploading…"
+                                                                            : missingStarting
+                                                                              ? "Preparing…"
+                                                                              : "Start missing"}
+                                              </button>
+                                  {#if uploadPaused}
+                                    <button type="button" class="missing-secondary-btn" onclick={resumeMissingUploads}>
+                                      <i class="fa-solid fa-play"></i> Resume uploads
+                                    </button>
+                                  {:else}
+                                    <button type="button" class="missing-secondary-btn" onclick={pauseMissingUploads} disabled={missingScanning}>
+                                      <i class="fa-solid fa-pause"></i> Pause uploads
+                                    </button>
+                                  {/if}
+                                  <span class="missing-foot-note">
+                                    {#if missingStarting}
+                                                                          Checking the folder and applying filters…
+                                                                        {:else if missingBatchPaused}
+                                                                          Uploads paused — press Resume uploads to continue.
+                                                                        {:else}
+                                                                          Start uses manual uploads (bypasses the minimum log-age wait). Pending logs stay in the queue drawer.
+                                                                        {/if}
+                                  </span>
         </div>
       </div>
     </div>
@@ -10737,10 +11030,23 @@ async function testWebhook(wh: any) {
           color: #fca5a5;
         }
         .missing-more {
-      display: flex;
-      justify-content: center;
-      padding: 14px 0 2px;
-    }
+              display: flex;
+              justify-content: center;
+              padding: 14px 0 4px;
+            }
+            .missing-more .missing-modal-btn {
+              min-width: min(320px, 80%);
+              min-height: 38px;
+              padding: 9px 18px;
+              border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+              border-radius: 8px;
+              background: color-mix(in srgb, var(--accent) 16%, transparent);
+              font-size: 12px;
+            }
+            .missing-more .missing-modal-btn:hover:not(:disabled) {
+              background: color-mix(in srgb, var(--accent) 26%, transparent);
+              border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+            }
     .missing-warning {
       display: flex;
       align-items: center;

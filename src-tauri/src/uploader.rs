@@ -2840,12 +2840,12 @@ pub async fn start_upload_loop(
             // Auto (watcher) path — subject to the min-time skip.
             maybe_path = rx.recv() => {
                 let path = match maybe_path { Some(p) => p, None => break };
-                spawn_upload(&app, &client, path, false).await;
-            }
-            // Manual path — never auto-skipped.
-            maybe_path = manual_rx.recv() => {
-                let path = match maybe_path { Some(p) => p, None => continue };
-                spawn_upload(&app, &client, path, true).await;
+                spawn_upload(&app, &client, path, false, true).await;
+                            }
+                            // Manual path — never auto-skipped.
+                            maybe_path = manual_rx.recv() => {
+                                let path = match maybe_path { Some(p) => p, None => continue };
+                                spawn_upload(&app, &client, path, true, false).await;
             }
         }
     }
@@ -2859,12 +2859,19 @@ pub(crate) async fn spawn_upload(
     client: &reqwest::Client,
     path: PathBuf,
     manual: bool,
+    check_min_fight: bool,
 ) -> tauri::async_runtime::JoinHandle<()> {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+
+    // A manual upload is an explicit user choice: clear any earlier automatic
+    // min-fight skip so it is not hidden from the missing-log list.
+    if manual {
+        let _ = crate::missing_logs::clear_min_fight_skipped(app, &file_path);
+    }
 
     // Dedup guard: if this file is already in-flight (queued/active) in the
     // live queue, don't re-process it — a re-triggered spawn (watcher re-scan,
@@ -2951,7 +2958,7 @@ pub(crate) async fn spawn_upload(
                 emit_queue(&emit_handle);
                 return tauri::async_runtime::spawn(async move {
                                     let _permit = permit;
-                                    let outcome = upload_file(app_clone, client_ref, path, manual).await;
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
                                     finish_queue(&fp_key, &emit_handle, outcome);
                                 });
                             } else {
@@ -2962,7 +2969,7 @@ pub(crate) async fn spawn_upload(
                                 });
                                 emit_queue(&emit_handle);
                                 return tauri::async_runtime::spawn(async move {
-                                    let outcome = upload_file(app_clone, client_ref, path, manual).await;
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
                                     finish_queue(&fp_key, &emit_handle, outcome);
                                 });
                             }
@@ -3256,7 +3263,20 @@ async fn wait_for_file_stability(path: &std::path::Path) {
 
 // ─── Per-file upload logic ────────────────────────────────────────────────────
 
-async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, manual: bool) -> UploadOutcome {
+fn is_min_fight_duration(duration_seconds: Option<f64>, min_log_seconds: f64) -> bool {
+    min_log_seconds > 0.0
+        && duration_seconds
+            .map(|d| d > 0.0 && d < min_log_seconds)
+            .unwrap_or(false)
+}
+
+async fn upload_file(
+    app: AppHandle,
+    client: reqwest::Client,
+    path: PathBuf,
+    manual: bool,
+    check_min_fight: bool,
+) -> UploadOutcome {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
         .file_name()
@@ -3277,7 +3297,9 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
         })
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
-    // Helper for shared file reading on Windows
+            let cfg = crate::config::load_config(&app);
+
+            // Helper for shared file reading on Windows
     fn read_file_shared(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         use std::fs::OpenOptions;
         let mut options = OpenOptions::new();
@@ -3294,9 +3316,36 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
     }
 
     // 1. Wait for stability first, so the file has been fully written by ArcDPS.
-    wait_for_file_stability(&path).await;
+        wait_for_file_stability(&path).await;
 
-    // 2. Read file bytes
+        // 1b. In-flight min-fight check: read only the header/first-last events.
+        //     If the log is too short, skip it before reading/uploading the body.
+        if check_min_fight && !manual && cfg.min_log_seconds > 0.0 {
+            if let Some(duration) = evtc_parser::parse_duration_file(&path) {
+                if is_min_fight_duration(Some(duration), cfg.min_log_seconds) {
+                    let _ = crate::missing_logs::mark_min_fight_skipped(&app, &file_path);
+                    let _ = app.emit(
+                        "upload-status",
+                        serde_json::json!({
+                            "file_name": file_name,
+                            "file_path": file_path,
+                            "status": "Skipped",
+                            "stage": "Skipped",
+                            "success": false,
+                            "duration": duration,
+                            "error_msg": format!(
+                                "Min fight: {:.1}s (limit {:.0}s)",
+                                duration, cfg.min_log_seconds
+                            ),
+                        }),
+                    );
+                    queue_mark_skipped(&file_path, &app);
+                    return UploadOutcome::Skipped;
+                }
+            }
+        }
+
+        // 2. Read file bytes
     let mut file_bytes_opt: Option<Vec<u8>> = None;
     for _ in 0..5 {
         match read_file_shared(&path) {
@@ -3398,10 +3447,9 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
     // too-short log, but we do NOT persist it to deleted_paths — only skip this
     // event. Persisting here is what created the silent ban loop.
     let local_duration = evtc_parser::parse_full_fight_duration(&file_bytes)
-        .or_else(|| evtc_parser::parse_duration(&file_bytes));
+            .or_else(|| evtc_parser::parse_duration(&file_bytes));
 
-    let cfg = crate::config::load_config(&app);
-    if !manual && cfg.min_log_seconds > 0.0 {
+        if !manual && cfg.min_log_seconds > 0.0 {
         if let Some(d) = local_duration {
             if d > 0.0 && d < cfg.min_log_seconds {
                             // Too short for an auto upload: skip THIS event only (no blacklist).
@@ -6744,9 +6792,11 @@ fn prune_backups(dir: &std::path::Path, keep: usize) {
 /// Force-close the main window from the backend (bypasses JS close-requested flow).
 #[tauri::command]
 pub async fn force_close_window(app: AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("main") {
-        w.destroy().map_err(|e| e.to_string())?;
-    }
+    // `destroy()` needs the core:window:allow-destroy permission, which the
+    // app's capabilities don't grant, so the Close button left the process
+    // alive after showing the backup modal. Exit the process instead; the
+    // frontend already ran the backup before enabling this button.
+    app.exit(0);
     Ok(())
 }
 
@@ -7192,6 +7242,21 @@ pub fn shape_log_stats(json: &Value) -> LogStats {
         players,
         targets,
         total_dps,
+    }
+}
+
+#[cfg(test)]
+mod min_fight_duration_tests {
+    use super::is_min_fight_duration;
+
+    #[test]
+    fn min_fight_threshold_boundaries() {
+        assert!(is_min_fight_duration(Some(11.999), 12.0));
+        assert!(!is_min_fight_duration(Some(12.0), 12.0));
+        assert!(is_min_fight_duration(Some(1.0), 2.0));
+        assert!(!is_min_fight_duration(Some(2.0), 2.0));
+        assert!(!is_min_fight_duration(None, 12.0));
+        assert!(!is_min_fight_duration(Some(0.0), 12.0));
     }
 }
 
