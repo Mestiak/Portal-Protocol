@@ -6,6 +6,8 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::AppHandle;
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -248,6 +250,138 @@ fn collect_log_files(
         });
     }
     Ok(())
+}
+
+#[allow(non_snake_case)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingStartResult {
+    pub requested: u32,
+    pub enqueued: u32,
+    pub alreadyQueued: u32,
+    pub paused: bool,
+    pub error: Option<String>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn scan_snapshot_for_app(
+    app: &AppHandle,
+    offset: usize,
+    limit: usize,
+) -> Result<MissingLogsSnapshot, String> {
+    let config = crate::config::load_config(app);
+    if config.logs_directory.trim().is_empty() {
+        return Err("No log folder is configured. Choose a log folder in Settings first.".to_string());
+    }
+    let root = std::path::PathBuf::from(&config.logs_directory);
+    let history_paths: Vec<String> = {
+        let guard = crate::config::history_file_set()
+            .ok_or("History is not loaded yet. Restart the app and try again.")?;
+        guard.iter().cloned().collect()
+    };
+    let history: HashSet<String> = history_paths.into_iter().collect();
+    let queue_entries = crate::uploader::queue_entries();
+    let stability_ms = config
+        .watch_stability_delay_ms
+        .saturating_add(1500)
+        .max(2000);
+    scan_missing_logs_sync(
+        &root,
+        &history,
+        &queue_entries,
+        now_ms(),
+        stability_ms,
+        offset,
+        limit,
+    )
+}
+
+#[tauri::command]
+pub async fn scan_missing_logs(app: AppHandle) -> Result<MissingLogsSnapshot, String> {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || scan_snapshot_for_app(&app_handle, 0, 200))
+        .await
+        .map_err(|e| format!("Missing-log scan failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_missing_logs_page(
+    app: AppHandle,
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<MissingLogItem>, String> {
+    if limit == 0 || limit > 500 {
+        return Err("Page limit must be between 1 and 500".to_string());
+    }
+    let app_handle = app.clone();
+    let offset = offset as usize;
+    let limit = limit as usize;
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        scan_snapshot_for_app(&app_handle, offset, limit)
+    })
+    .await
+    .map_err(|e| format!("Missing-log scan failed: {e}"))?
+    .map_err(|e| e)?;
+    Ok(snapshot.items)
+}
+
+#[tauri::command]
+pub async fn start_missing_uploads(app: AppHandle) -> Result<MissingStartResult, String> {
+    let app_handle = app.clone();
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        scan_snapshot_for_app(&app_handle, 0, usize::MAX)
+    })
+    .await
+    .map_err(|e| format!("Missing-log scan failed: {e}"))?
+    .map_err(|e| e)?;
+
+    let ready: Vec<std::path::PathBuf> = snapshot
+        .items
+        .into_iter()
+        .filter(|item| item.status == MissingStatus::Ready)
+        .map(|item| std::path::PathBuf::from(item.path))
+        .collect();
+    let paused = crate::uploader::is_upload_paused();
+    if ready.is_empty() {
+        return Ok(MissingStartResult {
+            requested: 0,
+            enqueued: 0,
+            alreadyQueued: 0,
+            paused,
+            error: None,
+        });
+    }
+
+    let tx = crate::uploader::missing_tx()
+        .ok_or_else(|| "Upload loop is not ready. Restart the app and try again.".to_string())?;
+    let mut enqueued = 0u32;
+    let mut error = None;
+    for path in ready {
+        if tx.is_closed() {
+            error = Some("The upload loop stopped before all missing logs were queued.".to_string());
+            break;
+        }
+        match tx.send(path) {
+            Ok(()) => enqueued += 1,
+            Err(_) => {
+                error = Some("The upload loop stopped before all missing logs were queued.".to_string());
+                break;
+            }
+        }
+    }
+    Ok(MissingStartResult {
+        requested: snapshot.missingCount as u32,
+        enqueued,
+        alreadyQueued: 0,
+        paused,
+        error,
+    })
 }
 
 #[cfg(test)]

@@ -20,6 +20,8 @@ use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::evtc_parser;
 
@@ -57,6 +59,29 @@ pub fn set_manual_tx(tx: Sender<PathBuf>) {
 }
 pub fn manual_tx() -> Option<Sender<PathBuf>> {
     MANUAL_TX.get().cloned()
+}
+
+// Dedicated channel for "Start missing logs". Unbounded so a large batch can be
+// queued without blocking the click; the upload loop drains it like any other path.
+static MISSING_TX: OnceLock<UnboundedSender<PathBuf>> = OnceLock::new();
+pub fn set_missing_tx(tx: UnboundedSender<PathBuf>) {
+    let _ = MISSING_TX.set(tx);
+}
+pub fn missing_tx() -> Option<UnboundedSender<PathBuf>> {
+    MISSING_TX.get().cloned()
+}
+pub fn is_upload_paused() -> bool {
+    upload_paused()
+}
+
+/// Snapshot the live queue as `(path, state)` pairs for the missing-log scanner.
+/// Keeps QueueItem private to uploader.rs while letting the scanner classify
+/// queued/active logs as pending instead of ready.
+pub(crate) fn queue_entries() -> Vec<(String, String)> {
+    queue_snapshot()
+        .into_iter()
+        .map(|item| (item.file_path, item.state))
+        .collect()
 }
 // log, not just the active ones. Bounded at 500 entries.
 // ─── Live concurrency gate ───────────────────────────────────────────────────
@@ -2701,7 +2726,8 @@ pub async fn start_upload_loop(
     app: AppHandle,
     mut rx: Receiver<PathBuf>,
     mut manual_rx: Receiver<PathBuf>,
-) {
+        mut missing_rx: UnboundedReceiver<PathBuf>,
+    ) {
     let cfg = crate::config::load_config(&app);
     UPLOAD_PAUSED
         .get_or_init(|| AtomicBool::new(false))
@@ -2726,11 +2752,17 @@ pub async fn start_upload_loop(
                 spawn_upload(&app, &client, path, false).await;
             }
             // Manual path — never auto-skipped.
-            maybe_path = manual_rx.recv() => {
-                let path = match maybe_path { Some(p) => p, None => continue };
-                spawn_upload(&app, &client, path, true).await;
-            }
-        }
+                        maybe_path = manual_rx.recv() => {
+                            let path = match maybe_path { Some(p) => p, None => continue };
+                            spawn_upload(&app, &client, path, true).await;
+                        }
+                        // Explicit "Start missing logs" path. It uses the manual flag so the
+                        // min-time auto-skip does not hide logs the user deliberately queued.
+                        maybe_path = missing_rx.recv() => {
+                            let path = match maybe_path { Some(p) => p, None => break };
+                            spawn_upload(&app, &client, path, true).await;
+                        }
+                    }
     }
 }
 
