@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mestiak
 // Licensed under MIT License
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
 use serde::{Deserialize, Serialize};
 /// dps.report `getJson` payload (used by `dragon_phase_state`).
@@ -1898,12 +1898,18 @@ pub fn parse_boss_id(bytes: &[u8]) -> Option<(u16, Option<String>)> {
 }
 
 /// Parse the total fight duration (ms) from an EVTC header.
+///
+/// Uncompressed logs are parsed in place; only zip archives are extracted to a
+/// temporary buffer. Avoids copying every log just to read two header events.
 pub fn parse_duration(bytes: &[u8]) -> Option<f64> {
-    let data: Vec<u8> = if bytes.starts_with(b"PK\x03\x04") {
-        extract_zip(bytes).ok()?
-    } else {
-        bytes.to_vec()
-    };
+    if bytes.starts_with(b"PK\x03\x04") {
+        let data = extract_zip(bytes).ok()?;
+        return parse_duration_slice(&data);
+    }
+    parse_duration_slice(bytes)
+}
+
+fn parse_duration_slice(data: &[u8]) -> Option<f64> {
     if data.len() < 20 || !data.starts_with(b"EVTC") {
         return None;
     }
@@ -1967,6 +1973,74 @@ pub fn parse_duration(bytes: &[u8]) -> Option<f64> {
         }
     }
     None
+}
+
+/// Cheap duration check for the upload preflight: reads the EVTC header and
+/// only the first/last events, instead of loading/parsing the whole log. Falls
+/// back to the full slice parse if the first/last events aren't the log markers.
+pub fn parse_duration_file(path: &std::path::Path) -> Option<f64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 20 {
+        return None;
+    }
+
+    let mut head = [0u8; 20];
+    file.read_exact(&mut head).ok()?;
+    if head.starts_with(b"PK\x03\x04") {
+        // Zip logs need decompression; this is the rare fallback path.
+        let bytes = std::fs::read(path).ok()?;
+        let data = extract_zip(&bytes).ok()?;
+        return parse_duration_slice(&data);
+    }
+    if !head.starts_with(b"EVTC") {
+        return None;
+    }
+
+    let revision = head[12];
+    let header_end = if revision == 0 { 15 } else { 16 };
+    let agent_count = ru32(&head, header_end).ok()? as usize;
+    let agents_base = header_end + 4;
+    let skills_base = agents_base + agent_count * 96;
+
+    let mut skill_count_bytes = [0u8; 4];
+    file.seek(SeekFrom::Start(skills_base as u64)).ok()?;
+    file.read_exact(&mut skill_count_bytes).ok()?;
+    let skill_count = u32::from_le_bytes(skill_count_bytes) as usize;
+    let skill_sz = if revision == 0 { 64 } else { 68 };
+    let events_base = skills_base + 4 + skill_count * skill_sz;
+    if events_base >= len as usize {
+        return None;
+    }
+
+    let event_sz = 64;
+    let event_count = (len as usize - events_base) / event_sz;
+    if event_count < 2 {
+        return None;
+    }
+    let statechange_offset = if revision == 0 { 54 } else { 56 };
+
+    let mut first = [0u8; 64];
+    file.seek(SeekFrom::Start(events_base as u64)).ok()?;
+    file.read_exact(&mut first).ok()?;
+    let last_offset = events_base as u64 + (event_count - 1) as u64 * event_sz as u64;
+    file.seek(SeekFrom::Start(last_offset)).ok()?;
+    let mut last = [0u8; 64];
+    file.read_exact(&mut last).ok()?;
+
+    let first_ts = ru64(&first, 0).ok()?;
+    let last_ts = ru64(&last, 0).ok()?;
+    if first[statechange_offset] == 1
+        && last[statechange_offset] == 2
+        && last_ts >= first_ts
+    {
+        return Some((last_ts - first_ts) as f64 / 1000.0);
+    }
+
+    // First/last events aren't the log markers; fall back to a full scan.
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    parse_duration_slice(&bytes)
 }
 
 /// Scans the agent table for an NPC with the given species ID and returns
@@ -3111,7 +3185,7 @@ mod harvest_dragon_tests {
     /// `healthPercents` is a sampled time series that may not cover the actual
     /// damage phase (e.g. only [[0, 100]] — the starting HP).
     #[test]
-    fn dragon_hp_prefers_healthPercentBurned_over_time_series() {
+    fn dragon_hp_prefers_health_percent_burned_over_time_series() {
         let json = json!({
             "success": false,
             "phases": [
@@ -3630,20 +3704,67 @@ mod quick_play_tests {
         ev[56] = state_change_byte; // is_statechange
         data.extend_from_slice(&ev);
 
-        data
-    }
+                data
+            }
 
-    #[test]
-    fn qp_new_format_buff_initial() {
-        // arcDPS build >= 20260501: buff applied as state change 18 (BuffInitial).
-        // The isBuff byte is also 18 (not 1).
-        let data = build_minimal_evtc(79492, 18, 18);
-        assert_eq!(
-            parse_is_quick_play(&data),
-            Some(true),
-            "should detect QP with new-format BuffInitial (stateChange=18, isBuff=18)"
-        );
-    }
+            #[test]
+            fn parse_duration_file_reads_log_markers_without_full_parse() {
+                // Build a minimal revision-1 EVTC with one player and two state-change
+                // events (log start/end), separated by 90 seconds. The fast path should
+                // read only the header and the first/last events.
+                let mut data: Vec<u8> = b"EVTC".to_vec();
+                data.extend_from_slice(&[0u8; 8]); // build date
+                data.push(1); // revision 1
+                data.extend_from_slice(&[0u8, 0u8]); // boss id
+                data.push(0); // padding
+                data.extend_from_slice(&1u32.to_le_bytes()); // one agent
+
+                let mut agent = vec![0u8; 96];
+                agent[0..8].copy_from_slice(&2000u64.to_le_bytes());
+                agent[8..12].copy_from_slice(&1u32.to_le_bytes());
+                let name = b"TestChar\0Account.1234\0:1\0";
+                agent[28..28 + name.len()].copy_from_slice(name);
+                data.extend_from_slice(&agent);
+                data.extend_from_slice(&0u32.to_le_bytes()); // zero skills
+
+                let mut start = vec![0u8; 64];
+                start[0..8].copy_from_slice(&1_000u64.to_le_bytes());
+                start[8..16].copy_from_slice(&2000u64.to_le_bytes());
+                start[16..24].copy_from_slice(&2000u64.to_le_bytes());
+                start[56] = 1; // revision 1: log start
+                data.extend_from_slice(&start);
+
+                let mut end = vec![0u8; 64];
+                end[0..8].copy_from_slice(&91_000u64.to_le_bytes());
+                end[8..16].copy_from_slice(&2000u64.to_le_bytes());
+                end[16..24].copy_from_slice(&2000u64.to_le_bytes());
+                end[56] = 2; // revision 1: log end
+                data.extend_from_slice(&end);
+
+                let path = std::env::temp_dir().join(format!(
+                    "pp-duration-test-{}-{}.zevtc",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::write(&path, &data).unwrap();
+                assert_eq!(parse_duration_file(&path), Some(90.0));
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn qp_new_format_buff_initial() {
+                // arcDPS build >= 20260501: buff applied as state change 18 (BuffInitial).
+                // The isBuff byte is also 18 (not 1).
+                let data = build_minimal_evtc(79492, 18, 18);
+                assert_eq!(
+                    parse_is_quick_play(&data),
+                    Some(true),
+                    "should detect QP with new-format BuffInitial (stateChange=18, isBuff=18)"
+                );
+            }
 
     #[test]
     fn qp_new_format_buff_apply() {

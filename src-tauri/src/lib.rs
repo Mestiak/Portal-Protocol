@@ -4,9 +4,11 @@
 
 mod config;
 mod db;
+mod deletion;
 mod squad_planner;
 mod external;
 mod history_filter;
+mod missing_logs;
 mod ei_ids;
 mod ei_runner;
 mod evtc_parser;
@@ -1333,7 +1335,7 @@ pub fn run() {
     // channel; `manual_tx`/`manual_rx` carries user-initiated uploads (drag-drop,
     // folder picker, explicit re-upload) so they can bypass the min-time auto-skip.
     let (tx, rx) = tokio::sync::mpsc::channel::<PathBuf>(100);
-    let (manual_tx, manual_rx) = tokio::sync::mpsc::channel::<PathBuf>(100);
+            let (manual_tx, manual_rx) = tokio::sync::mpsc::channel::<PathBuf>(100);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -1360,12 +1362,13 @@ pub fn run() {
             crate::uploader::set_app_handle(app_handle.clone());
             crate::uploader::set_manual_tx(manual_tx.clone());
 
-            // Spawn the tokio background loop for uploads. `rx` is the auto (watcher)
-            // channel; `manual_rx` is the user-initiated (drag/picker) channel. Both
-            // are drained by the same loop so manual uploads bypass the min-time ban.
-            tauri::async_runtime::spawn(async move {
-                uploader::start_upload_loop(app_handle, rx, manual_rx).await;
-            });
+                                    // Spawn the tokio background loop for uploads. `rx` is the auto
+                                    // (watcher) channel; `manual_rx` is the user-initiated
+                                    // (drag/picker) channel. Missing-log batches run through a
+                                    // separate serialized task so they never overlap.
+                                    tauri::async_runtime::spawn(async move {
+                                        uploader::start_upload_loop(app_handle, rx, manual_rx).await;
+                                    });
 
             // Historical startup self-heals are disabled. They were one-off repairs for
                         // older data; that data is already patched, and running them on launch
@@ -1524,8 +1527,11 @@ pub fn run() {
             get_history_count,
             get_migration_count,
             get_history_page_filtered,
-            get_history_page,
-            clear_history,
+                        get_history_page,
+                        crate::missing_logs::scan_missing_logs,
+                        crate::missing_logs::get_missing_logs_page,
+                        crate::missing_logs::start_missing_uploads,
+                        clear_history,
             crate::uploader::backfill_dps_history,
                         crate::uploader::backfill_mode_history,
                                                 crate::uploader::cancel_mode_backfill,
@@ -1542,7 +1548,8 @@ pub fn run() {
             crate::uploader::retry_upload,
             crate::uploader::get_upload_queue,
             delete_history_log,
-            get_feed,
+                        deletion::delete_history_logs_and_files,
+                        get_feed,
             save_feed,
             delete_history_logs,
             mark_log_deleted,

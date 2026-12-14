@@ -1241,6 +1241,56 @@ input:focus {
   }
 }
 
+/* Floating in-flight stepper cards (Uploads Feed) */
+.active-uploads-float {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+
+.float-card.card {
+  margin: 0;
+  max-width: 100%;
+}
+
+/* The stepper is for in-flight logs only; never paint the full action row there. */
+.float-card .log-actions-row {
+  display: none;
+}
+
+.expand-uploads {
+  align-self: flex-start;
+  min-width: min(320px, 100%);
+  min-height: 38px;
+  padding: 9px 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text, #f1f2f4);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.expand-uploads:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.expand-uploads.expanded {
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  border-color: color-mix(in srgb, var(--text-muted) 35%, transparent);
+}
+
 .wing-title-btn {
   display: flex;
   align-items: center;
