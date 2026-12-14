@@ -662,12 +662,33 @@
   type PatchNoteCategory = { category: string; items: PatchNoteItem[] };
   type PatchNoteVersion = { version: string; date: string; image?: string; notes: PatchNoteCategory[] };
   const PATCH_NOTES_DATA: PatchNoteVersion[] = [
-    {
-      version: "0.8.9",
-      date: "December 2026",
-      notes: [
-        {
-          category: "✨ New Encounter",
+      {
+        version: "0.9.0",
+        date: "December 2026",
+        notes: [
+          {
+            category: "🧭 Boon Uptime — Provider Icons",
+            items: [
+              {
+                title: "Quickness & Alacrity Icons for Boon Providers",
+                desc: "Open any log card and press Stats, then go to Boon Uptime. Players who generate Quickness or Alacrity now show the matching icon next to their name. Icons are based on outgoing boon generation (at least 20%), so players who only consume boons show nothing, and the icons follow the selected phase. There is no healer distinction: any provider gets the regular Quickness or Alacrity icon."
+              }
+            ]
+          },
+          {
+            category: "💬 Feedback & Requests",
+            items: [
+              { title: "Get in Touch", desc: "Something look wrong, or is there a mechanic you'd like added? DM me on Discord — Mestiak. Bug reports and requests are both welcome." }
+            ]
+          }
+        ]
+      },
+      {
+        version: "0.8.9",
+        date: "December 2026",
+        notes: [
+          {
+            category: "✨ New Encounter",
           items: [
             { title: "Freezie — Secret Lair of the Snowmen", desc: "The Wintersday strike now has a personalized Freezie photo/icon, a Wintersday category, the Secret Lair of the Snowmen header, and the boss name Freezie." }
           ]
