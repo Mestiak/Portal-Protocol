@@ -7,6 +7,7 @@ mod db;
 mod squad_planner;
 mod external;
 mod history_filter;
+mod missing_logs;
 mod ei_ids;
 mod ei_runner;
 mod evtc_parser;
