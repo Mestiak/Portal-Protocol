@@ -3111,7 +3111,7 @@ mod harvest_dragon_tests {
     /// `healthPercents` is a sampled time series that may not cover the actual
     /// damage phase (e.g. only [[0, 100]] — the starting HP).
     #[test]
-    fn dragon_hp_prefers_healthPercentBurned_over_time_series() {
+    fn dragon_hp_prefers_health_percent_burned_over_time_series() {
         let json = json!({
             "success": false,
             "phases": [

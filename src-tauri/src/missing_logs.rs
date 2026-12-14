@@ -2,12 +2,14 @@
 // Pure scan logic is separated from Tauri wiring so the counting/pagination rules
 // are testable without a running app.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
+
+use crate::evtc_parser;
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -261,6 +263,41 @@ pub struct MissingStartResult {
     pub alreadyQueued: u32,
     pub paused: bool,
     pub error: Option<String>,
+    pub items: Vec<MissingBatchItem>,
+    pub excludedConvergences: u32,
+    pub excludedMinFight: u32,
+}
+
+#[allow(dead_code)] // Serialized as the batch wire contract; variants are set by the frontend/backend transitions.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MissingBatchStatus {
+    Queued,
+    Uploading,
+    Completed,
+    Failed,
+    OnHold,
+    Excluded,
+}
+
+#[allow(non_snake_case)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingBatchItem {
+    pub path: String,
+    pub name: String,
+    pub relativePath: String,
+    pub sizeBytes: u64,
+    pub modifiedMs: u64,
+    pub status: MissingBatchStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MissingStartOptions {
+    pub exclude_convergences: bool,
+    pub exclude_min_fight: bool,
 }
 
 fn now_ms() -> u64 {
@@ -331,56 +368,174 @@ pub async fn get_missing_logs_page(
     Ok(snapshot.items)
 }
 
+fn is_convergence_like(item: &MissingLogItem) -> bool {
+    let hay = format!("{}/{}", item.relativePath, item.name).to_lowercase();
+    hay.contains("convergence") || hay.contains("convergences")
+}
+
+fn min_fight_excluded(duration_seconds: Option<f64>, min_log_seconds: f64) -> bool {
+    min_log_seconds > 0.0
+        && duration_seconds
+            .map(|d| d > 0.0 && d < min_log_seconds)
+            .unwrap_or(false)
+}
+
+fn build_missing_batch(
+    ready: Vec<MissingLogItem>,
+    options: &MissingStartOptions,
+    min_log_seconds: f64,
+) -> (Vec<MissingBatchItem>, u32, u32) {
+    let mut items = Vec::with_capacity(ready.len());
+    let mut excluded_convergences = 0u32;
+    let mut excluded_min_fight = 0u32;
+
+    for item in ready {
+        let mut status = MissingBatchStatus::Queued;
+        let mut error = None;
+
+        if options.exclude_convergences && is_convergence_like(&item) {
+            status = MissingBatchStatus::Excluded;
+            error = Some("Convergence".to_string());
+            excluded_convergences += 1;
+        } else if options.exclude_min_fight && min_log_seconds > 0.0 {
+            if let Ok(bytes) = fs::read(&item.path) {
+                let duration = evtc_parser::parse_full_fight_duration(&bytes)
+                    .or_else(|| evtc_parser::parse_duration(&bytes));
+                if min_fight_excluded(duration, min_log_seconds) {
+                    status = MissingBatchStatus::Excluded;
+                    error = Some(format!(
+                        "Min fight: {:.1}s (limit {:.0}s)",
+                        duration.unwrap_or(0.0),
+                        min_log_seconds
+                    ));
+                    excluded_min_fight += 1;
+                }
+            }
+        }
+
+        items.push(MissingBatchItem {
+            path: item.path,
+            name: item.name,
+            relativePath: item.relativePath,
+            sizeBytes: item.sizeBytes,
+            modifiedMs: item.modifiedMs,
+            status,
+            error,
+        });
+    }
+
+    (items, excluded_convergences, excluded_min_fight)
+}
+
+fn queue_state(path: &str) -> Option<String> {
+    crate::uploader::queue_entries()
+        .into_iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, state)| state)
+}
+
+/// Wait until a log leaves the live queue (finished/skipped/failed), so a missing
+/// batch never races the normal upload loop for the same file. Returns false on
+/// timeout; the caller skips the file rather than spawning a duplicate.
+async fn wait_for_queue_exit(path: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match queue_state(path).as_deref() {
+            Some("queued") | Some("active") => {}
+            _ => return true,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn start_missing_batch(app: AppHandle, items: Vec<MissingBatchItem>) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .unwrap_or_default();
+
+    for item in items {
+        if item.status != MissingBatchStatus::Queued {
+            continue;
+        }
+        // Wait for the global pause before each file. An in-flight upload is
+        // allowed to finish; the next one waits for Resume.
+        while crate::uploader::is_upload_paused() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        // If the normal upload loop already picked this file up, wait for it
+        // instead of spawning a second upload for the same log.
+        if queue_state(&item.path).as_deref().is_some_and(|s| s == "queued" || s == "active") {
+            if !wait_for_queue_exit(&item.path, Duration::from_secs(600)).await {
+                // Give up on a stuck queue entry rather than duplicate it.
+                continue;
+            }
+            // It finished (or was skipped/failed) under the normal pipeline;
+            // upload-status already updated the batch row.
+            continue;
+        }
+
+        let handle = crate::uploader::spawn_upload(
+            &app,
+            &client,
+            std::path::PathBuf::from(&item.path),
+            false, // missing batches must honor Min fight seconds
+        )
+        .await;
+        let _ = handle.await;
+    }
+}
+
 #[tauri::command]
-pub async fn start_missing_uploads(app: AppHandle) -> Result<MissingStartResult, String> {
+pub async fn start_missing_uploads(
+    app: AppHandle,
+    options: MissingStartOptions,
+) -> Result<MissingStartResult, String> {
     let app_handle = app.clone();
+    let scan_app = app_handle.clone();
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
-        scan_snapshot_for_app(&app_handle, 0, usize::MAX)
+        scan_snapshot_for_app(&scan_app, 0, usize::MAX)
     })
     .await
     .map_err(|e| format!("Missing-log scan failed: {e}"))?
     .map_err(|e| e)?;
 
-    let ready: Vec<std::path::PathBuf> = snapshot
+    let requested = snapshot.missingCount;
+    let cfg = crate::config::load_config(&app_handle);
+    let ready: Vec<MissingLogItem> = snapshot
         .items
         .into_iter()
         .filter(|item| item.status == MissingStatus::Ready)
-        .map(|item| std::path::PathBuf::from(item.path))
         .collect();
+
+    let (items, excluded_convergences, excluded_min_fight) =
+        build_missing_batch(ready, &options, cfg.min_log_seconds);
+    let enqueued = items
+        .iter()
+        .filter(|item| item.status == MissingBatchStatus::Queued)
+        .count() as u32;
     let paused = crate::uploader::is_upload_paused();
-    if ready.is_empty() {
-        return Ok(MissingStartResult {
-            requested: 0,
-            enqueued: 0,
-            alreadyQueued: 0,
-            paused,
-            error: None,
+
+    if enqueued > 0 {
+        let batch_items = items.clone();
+        tauri::async_runtime::spawn(async move {
+            start_missing_batch(app_handle, batch_items).await;
         });
     }
 
-    let tx = crate::uploader::missing_tx()
-        .ok_or_else(|| "Upload loop is not ready. Restart the app and try again.".to_string())?;
-    let mut enqueued = 0u32;
-    let mut error = None;
-    for path in ready {
-        if tx.is_closed() {
-            error = Some("The upload loop stopped before all missing logs were queued.".to_string());
-            break;
-        }
-        match tx.send(path) {
-            Ok(()) => enqueued += 1,
-            Err(_) => {
-                error = Some("The upload loop stopped before all missing logs were queued.".to_string());
-                break;
-            }
-        }
-    }
     Ok(MissingStartResult {
-        requested: snapshot.missingCount as u32,
+        requested,
         enqueued,
         alreadyQueued: 0,
         paused,
-        error,
+        error: None,
+        items,
+        excludedConvergences: excluded_convergences,
+        excludedMinFight: excluded_min_fight,
     })
 }
 
@@ -543,5 +698,169 @@ mod tests {
         let result = scan_missing_logs_sync(&missing, &history, &queue, now_ms(), 0, 0, 20);
         assert!(result.is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn convergence_like_matches_relative_path_or_name() {
+        let item = MissingLogItem {
+            path: "/logs/convergence.zevtc".into(),
+            name: "convergence.zevtc".into(),
+            relativePath: "Convergence Mount Balrior/convergence.zevtc".into(),
+            sizeBytes: 100,
+            modifiedMs: 0,
+            status: MissingStatus::Ready,
+        };
+        assert!(is_convergence_like(&item));
+
+        let normal = MissingLogItem {
+            name: "x.zevtc".into(),
+            relativePath: "Kaineng Overlook/x.zevtc".into(),
+            ..item.clone()
+        };
+        assert!(!is_convergence_like(&normal));
+
+        let nested = MissingLogItem { relativePath: "some/convergence/other.zevtc".into(), ..item.clone() };
+        assert!(is_convergence_like(&nested));
+    }
+
+    #[test]
+    fn min_fight_threshold_boundaries() {
+        assert!(min_fight_excluded(Some(11.999), 12.0));
+        assert!(!min_fight_excluded(Some(12.0), 12.0));
+        assert!(min_fight_excluded(Some(1.0), 2.0));
+        assert!(!min_fight_excluded(Some(2.0), 2.0));
+        assert!(!min_fight_excluded(None, 12.0));
+        assert!(!min_fight_excluded(Some(0.0), 12.0));
+    }
+
+    #[test]
+    fn missing_start_options_use_camel_case() {
+        let options = MissingStartOptions {
+            exclude_convergences: true,
+            exclude_min_fight: false,
+        };
+        let json = serde_json::to_value(&options).unwrap();
+        assert_eq!(json["excludeConvergences"], true);
+        assert_eq!(json["excludeMinFight"], false);
+    }
+
+    #[test]
+    fn build_missing_batch_excludes_short_logs() {
+        fn minimal_evtc(start_ms: u64, end_ms: u64) -> Vec<u8> {
+            // Minimal EVTC: revision 0, no agents/skills, two statechange events
+            // (1 = log start, 2 = log end) at the requested timestamps.
+            let mut data = vec![0u8; 15];
+            data[0..4].copy_from_slice(b"EVTC");
+            data[12] = 0;
+            data.extend_from_slice(&0u32.to_le_bytes()); // agent count
+            data.extend_from_slice(&0u32.to_le_bytes()); // skill count
+            let mut start = vec![0u8; 64];
+            start[0..8].copy_from_slice(&start_ms.to_le_bytes());
+            start[54] = 1; // statechange: log start
+            let mut end = vec![0u8; 64];
+            end[0..8].copy_from_slice(&end_ms.to_le_bytes());
+            end[54] = 2; // statechange: log end
+            data.extend_from_slice(&start);
+            data.extend_from_slice(&end);
+            data
+        }
+
+        let dir = temp_dir("min-fight-build");
+        let short = dir.join("short.zevtc");
+        let long = dir.join("long.zevtc");
+        fs::write(&short, minimal_evtc(0, 5_000)).unwrap();
+        fs::write(&long, minimal_evtc(0, 90_000)).unwrap();
+
+        let ready = vec![
+            MissingLogItem {
+                path: short.to_string_lossy().into_owned(),
+                name: "short.zevtc".into(),
+                relativePath: "short.zevtc".into(),
+                sizeBytes: 128,
+                modifiedMs: 0,
+                status: MissingStatus::Ready,
+            },
+            MissingLogItem {
+                path: long.to_string_lossy().into_owned(),
+                name: "long.zevtc".into(),
+                relativePath: "long.zevtc".into(),
+                sizeBytes: 128,
+                modifiedMs: 0,
+                status: MissingStatus::Ready,
+            },
+        ];
+        let options = MissingStartOptions {
+            exclude_convergences: false,
+            exclude_min_fight: true,
+        };
+        let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options, 60.0);
+        assert_eq!(excluded_conv, 0);
+        assert_eq!(excluded_min, 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.status == MissingBatchStatus::Excluded)
+                .count(),
+            1
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.status == MissingBatchStatus::Queued)
+                .count(),
+            1
+        );
+        assert!(items[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Min fight:"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_missing_batch_excludes_convergences() {
+        let ready = vec![
+            MissingLogItem {
+                path: "C:/logs/Convergence Mount Balrior/one.zevtc".into(),
+                name: "one.zevtc".into(),
+                relativePath: "Convergence Mount Balrior/one.zevtc".into(),
+                sizeBytes: 100,
+                modifiedMs: 0,
+                status: MissingStatus::Ready,
+            },
+            MissingLogItem {
+                path: "C:/logs/Kaineng Overlook/two.zevtc".into(),
+                name: "two.zevtc".into(),
+                relativePath: "Kaineng Overlook/two.zevtc".into(),
+                sizeBytes: 200,
+                modifiedMs: 0,
+                status: MissingStatus::Ready,
+            },
+        ];
+        let options = MissingStartOptions {
+            exclude_convergences: true,
+            exclude_min_fight: false,
+        };
+        let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options, 0.0);
+        assert_eq!(excluded_conv, 1);
+        assert_eq!(excluded_min, 0);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.status == MissingBatchStatus::Excluded)
+                .count(),
+            1
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.status == MissingBatchStatus::Queued)
+                .count(),
+            1
+        );
+        assert_eq!(items[0].error.as_deref(), Some("Convergence"));
     }
 }

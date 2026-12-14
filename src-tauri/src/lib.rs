@@ -1334,10 +1334,7 @@ pub fn run() {
     // channel; `manual_tx`/`manual_rx` carries user-initiated uploads (drag-drop,
     // folder picker, explicit re-upload) so they can bypass the min-time auto-skip.
     let (tx, rx) = tokio::sync::mpsc::channel::<PathBuf>(100);
-        let (manual_tx, manual_rx) = tokio::sync::mpsc::channel::<PathBuf>(100);
-        // Missing-logs Start path: unbounded so a large scan/Start does not block the
-        // UI; the upload loop drains it through the manual-upload flag.
-        let (missing_tx, missing_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+            let (manual_tx, manual_rx) = tokio::sync::mpsc::channel::<PathBuf>(100);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -1363,16 +1360,14 @@ pub fn run() {
             // flip) can spawn async recovery work without threading an AppHandle through.
             crate::uploader::set_app_handle(app_handle.clone());
             crate::uploader::set_manual_tx(manual_tx.clone());
-                        crate::uploader::set_missing_tx(missing_tx.clone());
 
-                        // Spawn the tokio background loop for uploads. `rx` is the auto
-                        // (watcher) channel; `manual_rx` is the user-initiated (drag/picker)
-                        // channel; `missing_rx` is the explicit "Start missing logs" channel.
-                        // All are drained by the same loop so manual/missing uploads bypass
-                        // the min-time auto-skip.
-                        tauri::async_runtime::spawn(async move {
-                            uploader::start_upload_loop(app_handle, rx, manual_rx, missing_rx).await;
-                        });
+                                    // Spawn the tokio background loop for uploads. `rx` is the auto
+                                    // (watcher) channel; `manual_rx` is the user-initiated
+                                    // (drag/picker) channel. Missing-log batches run through a
+                                    // separate serialized task so they never overlap.
+                                    tauri::async_runtime::spawn(async move {
+                                        uploader::start_upload_loop(app_handle, rx, manual_rx).await;
+                                    });
 
             // Historical startup self-heals are disabled. They were one-off repairs for
                         // older data; that data is already patched, and running them on launch

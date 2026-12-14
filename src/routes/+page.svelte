@@ -3,7 +3,7 @@
 <!-- Licensed under MIT License -->
 
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { slide, scale, fly, fade } from "svelte/transition";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
@@ -414,13 +414,321 @@
   let skippedCount = $derived(uploadQueue.filter((q) => q.state === "skipped").length);
 
   async function togglePauseUploads() {
-    const wasPaused = uploadPaused;
-    uploadPaused = !wasPaused; // optimistic
-    try {
-      if (wasPaused) await invoke("resume_uploads");
-      else await invoke("pause_uploads");
-    } catch (e) { console.error("pause/resume uploads failed", e); uploadPaused = wasPaused; }
-  }
+      const wasPaused = uploadPaused;
+      uploadPaused = !wasPaused; // optimistic
+      try {
+        if (wasPaused) await invoke("resume_uploads");
+        else await invoke("pause_uploads");
+      } catch (e) { console.error("pause/resume uploads failed", e); uploadPaused = wasPaused; }
+    }
+
+    // ─── Missing-logs scan (Uploads tab) ────────────────────────────────────
+    // Derived from disk + History + live queue. The backend returns one page; the
+    // frontend keeps a short "Show more" tail so the modal can page without a
+    // separate persisted missing list.
+    type MissingStatus = "ready" | "queued" | "active";
+        type MissingBatchStatus = "queued" | "uploading" | "completed" | "failed" | "onHold" | "excluded";
+        interface MissingLogItem {
+          path: string;
+          name: string;
+          relativePath: string;
+          sizeBytes: number;
+          modifiedMs: number;
+          status: MissingStatus;
+        }
+        interface MissingLogsSnapshot {
+          schemaVersion: number;
+          folderPath: string;
+          folderName: string;
+          totalLogs: number;
+          missingCount: number;
+          readyCount: number;
+          queuedCount: number;
+          activeCount: number;
+          unreadableCount: number;
+          scannedAtMs: number;
+          error: string | null;
+          items: MissingLogItem[];
+          hasMore: boolean;
+        }
+        interface MissingBatchItem {
+          path: string;
+          name: string;
+          relativePath: string;
+          sizeBytes: number;
+          modifiedMs: number;
+          status: MissingBatchStatus;
+          error: string | null;
+        }
+        interface MissingStartOptions {
+          excludeConvergences: boolean;
+          excludeMinFight: boolean;
+        }
+        interface MissingStartResult {
+          requested: number;
+          enqueued: number;
+          alreadyQueued: number;
+          paused: boolean;
+          error: string | null;
+          items: MissingBatchItem[];
+          excludedConvergences: number;
+          excludedMinFight: number;
+        }
+
+        let missingSnapshot = $state<MissingLogsSnapshot | null>(null);
+        let missingModalOpen = $state(false);
+        let missingMinimized = $state(false);
+        let missingScanning = $state(false);
+        let missingLoadingMore = $state(false);
+        let missingStarting = $state(false);
+        let missingError = $state("");
+        let missingExtraItems = $state<MissingLogItem[]>([]);
+        let missingBatchItems = $state<MissingBatchItem[]>([]);
+        let missingExcludeConvergences = $state(true);
+            let missingExcludeMinFight = $state(false);
+            // Default the min-fight filter on when Settings sets a threshold; keep the
+            // user's choice otherwise. The effect depends only on the setting.
+            $effect(() => {
+              missingExcludeMinFight = min_log_seconds > 0;
+            });
+        let missingStartPending = $state(0);
+        let missingStartPaused = $state(false);
+        let missingScanSeq = 0;
+        let missingScanButton: HTMLButtonElement | null = $state(null);
+        let missingRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+        let missingBatchUploading = $derived(missingBatchItems.filter((i) => i.status === "uploading").length);
+        let missingBatchQueued = $derived(missingBatchItems.filter((i) => i.status === "queued").length);
+        let missingBatchCompleted = $derived(missingBatchItems.filter((i) => i.status === "completed").length);
+        let missingBatchFailed = $derived(missingBatchItems.filter((i) => i.status === "failed").length);
+        let missingBatchExcluded = $derived(missingBatchItems.filter((i) => i.status === "excluded").length);
+        let missingBatchActive = $derived(
+          missingBatchItems.some((i) => i.status === "queued" || i.status === "uploading" || i.status === "onHold"),
+        );
+        let missingBadgeLabel = $derived.by(() => {
+          if (missingBatchItems.length === 0) {
+            if (missingStartPaused && missingStartPending > 0) return `Queued ${missingStartPending}`;
+            return String(missingSnapshot?.readyCount ?? 0);
+          }
+          if (missingBatchActive) {
+            return missingBatchUploading > 0
+              ? `Uploading ${missingBatchUploading}`
+              : `Queued ${missingBatchQueued}`;
+          }
+          if (missingBatchFailed > 0) return `Failed ${missingBatchFailed}`;
+          return `Completed ${missingBatchCompleted}`;
+        });
+        let missingBadgeVisible = $derived(
+              missingBatchItems.length > 0 || (missingSnapshot?.readyCount ?? 0) > 0,
+            );
+            let missingLoadedCount = $derived(
+          missingBatchItems.length > 0
+            ? missingBatchItems.length
+            : missingSnapshot
+              ? missingSnapshot.items.length + missingExtraItems.length
+              : 0,
+        );
+        let missingHasMore = $derived(
+          missingBatchItems.length === 0 &&
+            !!missingSnapshot &&
+            missingLoadedCount < missingSnapshot.missingCount,
+        );
+
+        function formatMissingBytes(bytes: number): string {
+          if (bytes < 1024) return `${bytes} B`;
+          const units = ["KB", "MB", "GB"];
+          let value = bytes / 1024;
+          let unit = 0;
+          while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024;
+            unit += 1;
+          }
+          return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
+        }
+
+        function formatMissingDate(ms: number): string {
+          return new Date(ms).toLocaleString();
+        }
+
+        function missingBatchStatusLabel(status: MissingBatchStatus): string {
+          switch (status) {
+            case "queued":
+              return "Queued";
+            case "uploading":
+              return "Uploading";
+            case "completed":
+              return "Completed";
+            case "failed":
+              return "Failed";
+            case "onHold":
+              return "On hold";
+            case "excluded":
+              return "Excluded";
+          }
+        }
+
+        function missingBatchStatusIcon(status: MissingBatchStatus): string {
+          switch (status) {
+            case "queued":
+              return "fa-hourglass-half";
+            case "uploading":
+              return "fa-spinner fa-spin";
+            case "completed":
+              return "fa-circle-check";
+            case "failed":
+              return "fa-triangle-exclamation";
+            case "onHold":
+              return "fa-pause";
+            case "excluded":
+              return "fa-circle-slash";
+          }
+        }
+
+        function updateMissingBatchStatus(path: string, status: MissingBatchStatus, error?: string | null) {
+              const idx = missingBatchItems.findIndex((item) => item.path === path);
+              if (idx === -1) return;
+              const current = missingBatchItems[idx];
+              const terminal: MissingBatchStatus[] = ["completed", "failed", "excluded"];
+              const currentTerminal = terminal.includes(current.status);
+              const nextTerminal = terminal.includes(status);
+              // A terminal row is final; do not let a late duplicate/early stage event
+              // move it backwards. Terminal error text still refreshes if it's missing.
+              if (currentTerminal && !nextTerminal) return;
+              missingBatchItems = missingBatchItems.map((item, index) =>
+                index === idx
+                  ? { ...item, status, error: error ?? item.error }
+                  : item,
+              );
+            }
+
+    async function refreshMissingLogs(options: { showLoading?: boolean } = {}) {
+      const showLoading = options.showLoading ?? missingModalOpen;
+      const seq = ++missingScanSeq;
+      if (showLoading) missingScanning = true;
+      try {
+        const snapshot = await invoke<MissingLogsSnapshot>("scan_missing_logs");
+        if (seq !== missingScanSeq) return;
+        missingSnapshot = snapshot;
+              missingError = snapshot.error ?? "";
+      } catch (e) {
+        if (seq !== missingScanSeq) return;
+        missingError = typeof e === "string" ? e : String(e);
+      } finally {
+        if (seq === missingScanSeq && showLoading) missingScanning = false;
+      }
+    }
+
+    async function showMissingMore() {
+      if (missingLoadingMore || !missingSnapshot || !missingHasMore) return;
+      missingLoadingMore = true;
+      try {
+        const page = await invoke<MissingLogItem[]>("get_missing_logs_page", {
+          offset: missingLoadedCount,
+          limit: 200,
+        });
+        if (page.length > 0) missingExtraItems = [...missingExtraItems, ...page];
+      } catch (e) {
+        missingError = typeof e === "string" ? e : String(e);
+      } finally {
+        missingLoadingMore = false;
+      }
+    }
+
+    async function openMissingLogs() {
+      missingModalOpen = true;
+      missingMinimized = false;
+      missingExtraItems = [];
+      await refreshMissingLogs({ showLoading: true });
+    }
+
+    function minimizeMissingLogs() {
+      missingMinimized = true;
+    }
+
+    function restoreMissingLogs() {
+      missingMinimized = false;
+    }
+
+    async function closeMissingLogs() {
+      missingModalOpen = false;
+      missingMinimized = false;
+      missingExtraItems = [];
+      if (missingScanButton) {
+        await tick();
+        missingScanButton.focus();
+      }
+    }
+
+    async function startMissingUploads() {
+          if (missingStarting || missingBatchActive) return;
+          missingStarting = true;
+          missingError = "";
+          try {
+            const result = await invoke<MissingStartResult>("start_missing_uploads", {
+              options: {
+                excludeConvergences: missingExcludeConvergences,
+                excludeMinFight: missingExcludeMinFight,
+              },
+            });
+            if (result.error) missingError = result.error;
+            missingBatchItems = result.items ?? [];
+            missingExtraItems = [];
+            missingStartPending = result.enqueued;
+            missingStartPaused = result.paused;
+            await refreshMissingLogs({ showLoading: false });
+            const excluded = (result.excludedConvergences ?? 0) + (result.excludedMinFight ?? 0);
+            if (result.enqueued > 0) {
+              showToast(
+                result.paused
+                  ? `Queued ${result.enqueued} missing log${result.enqueued === 1 ? "" : "s"} — uploads stay paused.${excluded > 0 ? ` ${excluded} excluded.` : ""}`
+                  : `Queued ${result.enqueued} missing log${result.enqueued === 1 ? "" : "s"}.${excluded > 0 ? ` ${excluded} excluded.` : ""}`,
+                result.paused ? "default" : "success",
+              );
+            } else if (!result.error) {
+              showToast(
+                excluded > 0
+                  ? `Nothing to upload — ${excluded} log${excluded === 1 ? "" : "s"} excluded by the filters.`
+                  : "No missing logs to upload.",
+                "default",
+              );
+            }
+          } catch (e) {
+            missingError = typeof e === "string" ? e : String(e);
+          } finally {
+            missingStarting = false;
+          }
+        }
+
+    async function pauseMissingUploads() {
+      try {
+        await invoke("pause_uploads");
+        uploadPaused = true;
+        await refreshMissingLogs({ showLoading: false });
+        showToast("Uploads paused.", "default");
+      } catch (e) {
+        missingError = typeof e === "string" ? e : String(e);
+      }
+    }
+
+    async function resumeMissingUploads() {
+      try {
+        await invoke("resume_uploads");
+        uploadPaused = false;
+        missingStartPaused = false;
+        missingStartPending = 0;
+        await refreshMissingLogs({ showLoading: false });
+        showToast("Uploads resumed.", "success");
+      } catch (e) {
+        missingError = typeof e === "string" ? e : String(e);
+      }
+    }
+
+    function handleMissingKeydown(e: KeyboardEvent) {
+      if (e.key !== "Escape" || !missingModalOpen) return;
+      e.preventDefault();
+      if (missingMinimized) restoreMissingLogs();
+      else closeMissingLogs();
+    }
 
   function enqueueDpsRetry(file_path: string) {
     if (!dpsQueue.includes(file_path)) {
@@ -4489,6 +4797,17 @@
     let unlistenModeBackfill: (() => void) | null = null;
     let disposed = false;
 
+    const refreshMissingDebounced = () => {
+      if (missingRefreshTimer) clearTimeout(missingRefreshTimer);
+      missingRefreshTimer = setTimeout(() => {
+        void refreshMissingLogs({ showLoading: false });
+      }, 1200);
+    };
+    const handleMissingFocus = () => refreshMissingDebounced();
+
+    window.addEventListener("focus", handleMissingFocus, false);
+    window.addEventListener("keydown", handleMissingKeydown, false);
+
     // Live progress for the launch-time CM/LCM Mode-flag self-heal. Shows a banner
     // above the History feed while dps.report is re-checked, then auto-hides.
 
@@ -4541,8 +4860,29 @@
 
       unlistenUpload = await listen<UploadRecord>("upload-status", (event) => {
         const r = event.payload;
-        // Ignore re-emissions of paths the user deleted from the feed.
-        if (deletedPaths.has(r.file_path)) return;
+                // Ignore re-emissions of paths the user deleted from the feed.
+                if (deletedPaths.has(r.file_path)) return;
+
+                // ── Missing-log batch live status ───────────────────────────────
+                // The backend keeps a snapshot of the batch and returns it on Start;
+                // these events are the live source of truth for each row. Terminal
+                // statuses never move backwards; queued/active only fill in before a
+                // row reaches a terminal state.
+                if (r.status === "Completed" || r.status === "Duplicate") {
+                  updateMissingBatchStatus(r.file_path, "completed");
+                } else if (r.status === "Failed") {
+                  updateMissingBatchStatus(r.file_path, "failed", r.error_msg ?? null);
+                } else if (r.status === "On Hold") {
+                  updateMissingBatchStatus(r.file_path, "onHold", r.error_msg ?? null);
+                } else if (r.status === "Processing") {
+                  updateMissingBatchStatus(r.file_path, "uploading");
+                } else if (r.status === "Uploading") {
+                  updateMissingBatchStatus(r.file_path, "uploading");
+                } else if (r.status === "Queued") {
+                  updateMissingBatchStatus(r.file_path, "queued");
+                } else if (r.status === "Skipped") {
+                  updateMissingBatchStatus(r.file_path, "excluded", r.error_msg ?? null);
+                }
 
         // ── Store isolation (Feed / History / Folders operate independently) ──
         // A record only belongs in the Uploads Feed if it is NOT already housed in
@@ -4738,9 +5078,26 @@
           }, 500);
         }
 
+        // Mirror the live queue onto the missing-batch rows. Only queued/active rows
+        // move; terminal rows are left alone by updateMissingBatchStatus semantics.
+        const queueByPath = new Map(newItems.map((q) => [q.file_path, q.state]));
+                const originalBatchItems = missingBatchItems;
+                        let batchChanged = false;
+                        const nextBatchItems: MissingBatchItem[] = originalBatchItems.map((item): MissingBatchItem => {
+                  const state = queueByPath.get(item.path);
+                  if (!state) return item;
+                  if (item.status === "queued" || item.status === "uploading") {
+                    batchChanged = true;
+                    return { ...item, status: state === "active" ? "uploading" : "queued" };
+                  }
+                  return item;
+                });
+                if (batchChanged) missingBatchItems = nextBatchItems;
+
         uploadQueue = newItems;
-        uploadPaused = event.payload.paused ?? false;
-      });
+                uploadPaused = event.payload.paused ?? false;
+                refreshMissingDebounced();
+              });
 
       // Seed the queue from Rust on mount (covers logs already queued before the UI opened).
       try {
@@ -4748,8 +5105,9 @@
         uploadQueue = q.items ?? [];
         uploadPaused = q.paused ?? false;
       } catch (e) { /* command may not exist on older builds */ }
+            void refreshMissingLogs({ showLoading: false });
 
-      unlistenVloxx = await listen<number>("vloxx_lcm_repaired", () => {
+            unlistenVloxx = await listen<number>("vloxx_lcm_repaired", () => {
         vloxxLcmNotice = true;
       });
 
@@ -4772,9 +5130,12 @@
         window.removeEventListener("dragover", preventDragDefault);
         window.removeEventListener("drop", preventDragDefault);
         window.removeEventListener("online", handleOnline);
-        window.removeEventListener("offline", handleOffline);
-        window.removeEventListener("click", handleDocumentClick);
-        unlistenUpload?.();
+                window.removeEventListener("offline", handleOffline);
+                window.removeEventListener("click", handleDocumentClick);
+                window.removeEventListener("focus", handleMissingFocus, false);
+                window.removeEventListener("keydown", handleMissingKeydown, false);
+                if (missingRefreshTimer) clearTimeout(missingRefreshTimer);
+                unlistenUpload?.();
         unlistenDrag?.();
         unlistenQueue?.();
         unlistenVloxx?.();
@@ -7167,7 +7528,19 @@ async function testWebhook(wh: any) {
           totalCount={uploads.filter(u => !deletedPaths.has(u.file_path)).length}
         />
         <div style="display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap;">
-          <button class="action-btn btn-delete" onclick={() => copyAllLinks(filteredUploads)} title="Copy every uploaded link in this view">
+                  <button
+                    bind:this={missingScanButton}
+                    class="action-btn missing-scan-btn"
+                    onclick={openMissingLogs}
+                    title="Scan the log folder for logs that have not been uploaded"
+                  >
+                    <i class="fa-solid fa-magnifying-glass" style="margin-right: 4px;"></i>
+                    Scan Missing Logs
+                    {#if missingBadgeVisible}
+                                          <span class="missing-count-badge">{missingBadgeLabel}</span>
+                                        {/if}
+                  </button>
+                  <button class="action-btn btn-delete" onclick={() => copyAllLinks(filteredUploads)} title="Copy every uploaded link in this view">
             <i class="fa-solid fa-copy" style="margin-right: 4px;"></i> Copy All Links
           </button>
           {#if uploads.length > 0}
@@ -9621,6 +9994,210 @@ async function testWebhook(wh: any) {
   </div>
 {/if}
 
+{#if missingModalOpen}
+  {#if missingMinimized}
+    {#if missingBadgeVisible}
+          <button
+            type="button"
+            class="missing-minimized-chip"
+            onclick={restoreMissingLogs}
+            title="Restore missed-logs modal"
+          >
+            <i class="fa-solid fa-triangle-exclamation"></i>
+            <span>Missed logs {missingBadgeLabel}</span>
+            <i class="fa-solid fa-expand"></i>
+          </button>
+        {/if}
+  {:else}
+    <div
+      class="missing-modal-overlay"
+            role="dialog"
+            tabindex="-1"
+            aria-modal="true"
+      aria-label="Missed logs"
+      onclick={(e) => { if (e.target === e.currentTarget) closeMissingLogs(); }}
+      onkeydown={(e) => { if (e.key === "Escape") closeMissingLogs(); }}
+    >
+      <div class="missing-modal-card">
+        <div class="missing-modal-head">
+          <div class="missing-modal-title">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            Missed logs
+          </div>
+          <div class="missing-modal-actions">
+            <button type="button" class="missing-modal-btn" onclick={() => refreshMissingLogs()} disabled={missingScanning} title="Rescan">
+              <i class="fa-solid fa-rotate"></i>
+            </button>
+            <button type="button" class="missing-modal-btn" onclick={minimizeMissingLogs} title="Minimize">
+              <i class="fa-solid fa-minus"></i>
+            </button>
+            <button type="button" class="missing-modal-btn" onclick={closeMissingLogs} aria-label="Close missed logs" title="Close">
+              <i class="fa-solid fa-xmark"></i>
+            </button>
+          </div>
+        </div>
+
+        <div class="missing-modal-body">
+          {#if missingError}
+            <div class="missing-error" role="alert">
+              <i class="fa-solid fa-triangle-exclamation"></i>
+              <span>{missingError}</span>
+              <button type="button" class="missing-modal-btn" onclick={() => openMissingLogs()}>Retry</button>
+            </div>
+          {:else if !missingSnapshot}
+            <div class="missing-scanning">
+              <i class="fa-solid fa-spinner fa-spin"></i>
+              <span>Scanning the log folder for missed logs…</span>
+            </div>
+          {:else if missingSnapshot.missingCount === 0}
+            <div class="missing-empty">
+              <i class="fa-solid fa-circle-check"></i>
+              <strong>No missed logs</strong>
+              <span>Every stable log in {missingSnapshot.folderName} is already in History or queued.</span>
+            </div>
+          {:else}
+            <div class="missing-summary">
+              <div class="missing-folder">
+                <i class="fa-solid fa-folder"></i>
+                <div>
+                  <strong>{missingSnapshot.folderName}</strong>
+                  <code>{missingSnapshot.folderPath}</code>
+                </div>
+              </div>
+              <div class="missing-stats">
+                <span><strong>{missingSnapshot.missingCount}</strong> missed</span>
+                <span><strong>{missingSnapshot.readyCount}</strong> ready</span>
+                <span><strong>{missingSnapshot.queuedCount + missingSnapshot.activeCount}</strong> pending</span>
+                <span><strong>{missingSnapshot.totalLogs}</strong> total logs</span>
+                              </div>
+                            </div>
+
+                            <div class="missing-filters">
+                              <label class="missing-filter">
+                                <input
+                                  type="checkbox"
+                                  bind:checked={missingExcludeConvergences}
+                                  disabled={missingBatchActive || missingStarting}
+                                />
+                                <span>Exclude Convergences</span>
+                              </label>
+                              <label class="missing-filter">
+                                <input
+                                  type="checkbox"
+                                  bind:checked={missingExcludeMinFight}
+                                  disabled={missingBatchActive || missingStarting || min_log_seconds <= 0}
+                                />
+                                <span>Exclude min-fight logs</span>
+                              </label>
+                              {#if min_log_seconds <= 0}
+                                <span class="missing-filter-hint">Set Min fight seconds in Settings to enable this.</span>
+                              {/if}
+                            </div>
+
+                            {#if missingBatchItems.length > 0}
+                              <div class="missing-batch-summary" aria-live="polite">
+                                <span>
+                                  <strong>{missingBatchUploading}</strong> uploading ·
+                                  <strong>{missingBatchCompleted}</strong> completed ·
+                                  <strong>{missingBatchFailed}</strong> failed ·
+                                  <strong>{missingBatchExcluded}</strong> excluded
+                                </span>
+                                {#if missingBatchActive}
+                                  <span class="missing-batch-paused">
+                                    <i class="fa-solid fa-pause"></i> Paused or waiting on the current upload
+                                  </span>
+                                {/if}
+                              </div>
+                            {/if}
+
+                            <div class="missing-list" aria-live="polite">
+                                                          {#if missingBatchItems.length > 0}
+                                                            {#each missingBatchItems as item (item.path)}
+                                                              <div
+                                                                class="missing-row"
+                                                                class:is-pending={item.status === "queued" || item.status === "uploading" || item.status === "onHold"}
+                                                              >
+                                                                <i class="fa-solid {missingBatchStatusIcon(item.status)}"></i>
+                                                                <div class="missing-row-main">
+                                                                  <strong>{item.name}</strong>
+                                                                  <span>{item.relativePath}</span>
+                                                                </div>
+                                                                <div class="missing-row-meta">
+                                                                  <span>{formatMissingBytes(item.sizeBytes)}</span>
+                                                                  <span>{formatMissingDate(item.modifiedMs)}</span>
+                                                                  {#if item.error}
+                                                                    <span class="missing-row-error" title={item.error}>{item.error}</span>
+                                                                  {/if}
+                                                                  <span class="missing-status missing-status-{item.status}">
+                                                                    {missingBatchStatusLabel(item.status)}
+                                                                  </span>
+                                                                </div>
+                                                              </div>
+                                                            {/each}
+                                                          {:else if missingSnapshot}
+                                                            {#each [...missingSnapshot.items, ...missingExtraItems] as item (item.path)}
+                                                              <div class="missing-row" class:is-pending={item.status !== "ready"}>
+                                                                <i class="fa-solid {item.status === 'ready' ? 'fa-circle-dot' : 'fa-hourglass-half'}"></i>
+                                                                <div class="missing-row-main">
+                                                                  <strong>{item.name}</strong>
+                                                                  <span>{item.relativePath}</span>
+                                                                </div>
+                                                                <div class="missing-row-meta">
+                                                                  <span>{formatMissingBytes(item.sizeBytes)}</span>
+                                                                  <span>{formatMissingDate(item.modifiedMs)}</span>
+                                                                  <span class="missing-status missing-status-{item.status}">
+                                                                    {item.status === "ready" ? "Ready" : item.status === "queued" ? "Queued" : "Active"}
+                                                                  </span>
+                                                                </div>
+                                                              </div>
+                                                            {/each}
+                                                          {/if}
+                                                        </div>
+
+            {#if missingHasMore}
+              <div class="missing-more">
+                <button type="button" class="missing-modal-btn" onclick={showMissingMore} disabled={missingLoadingMore}>
+                  <i class="fa-solid {missingLoadingMore ? 'fa-spinner fa-spin' : 'fa-list'}"></i>
+                  {missingLoadingMore ? "Loading…" : `Show ${Math.min(200, missingSnapshot.missingCount - missingLoadedCount)} more`}
+                </button>
+              </div>
+            {:else if missingSnapshot.unreadableCount > 0}
+              <p class="missing-warning">
+                <i class="fa-solid fa-circle-info"></i>
+                {missingSnapshot.unreadableCount} file(s) could not be read during the scan.
+              </p>
+            {/if}
+          {/if}
+        </div>
+
+        <div class="missing-modal-foot">
+          <button
+            type="button"
+            class="missing-primary-btn"
+            onclick={startMissingUploads}
+            disabled={missingScanning || missingStarting || missingBatchActive || !missingSnapshot || missingSnapshot.readyCount === 0}
+                      >
+                        <i class="fa-solid {missingStarting ? 'fa-spinner fa-spin' : 'fa-play'}"></i>
+                        {missingBatchActive ? "Uploading…" : missingStarting ? "Starting…" : "Start missing"}
+                      </button>
+          {#if uploadPaused}
+            <button type="button" class="missing-secondary-btn" onclick={resumeMissingUploads}>
+              <i class="fa-solid fa-play"></i> Resume uploads
+            </button>
+          {:else}
+            <button type="button" class="missing-secondary-btn" onclick={pauseMissingUploads} disabled={missingScanning}>
+              <i class="fa-solid fa-pause"></i> Pause uploads
+            </button>
+          {/if}
+          <span class="missing-foot-note">
+            Start uses manual uploads (bypasses the minimum log-age wait). Pending logs stay in the queue drawer.
+          </span>
+        </div>
+      </div>
+    </div>
+  {/if}
+{/if}
+
 <style>
   /* ── Global Upload Queue pill (footer, visible on every tab) ── */
   .upload-queue-pill {
@@ -9795,5 +10372,431 @@ async function testWebhook(wh: any) {
   }
 
   :global(.reduce-motion) .sb-chevron { transition: none; }
-</style>
+
+    /* ─── Missing-logs scan ─── */
+    .missing-scan-btn {
+      border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+    }
+    .missing-scan-btn:hover {
+      background: color-mix(in srgb, var(--accent) 26%, transparent);
+    }
+    .missing-count-badge {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-width: 20px;
+          height: 20px;
+          margin-left: 4px;
+          padding: 0 7px;
+          border-radius: 10px;
+          background: var(--accent);
+          color: #fff;
+          font-size: 11px;
+          font-weight: 700;
+          line-height: 1;
+          white-space: nowrap;
+        }
+
+        .missing-filters {
+          display: flex;
+          align-items: center;
+          gap: 14px;
+          flex-wrap: wrap;
+          margin: -4px 0 12px;
+          font-size: 11px;
+          color: var(--text, #f1f2f4);
+        }
+        .missing-filter {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          cursor: pointer;
+          user-select: none;
+        }
+        .missing-filter input {
+          accent-color: var(--accent, #6366f1);
+          margin: 0;
+        }
+        .missing-filter input:disabled {
+          cursor: default;
+          opacity: 0.5;
+        }
+        .missing-filter-hint {
+          font-size: 10px;
+          color: var(--text-muted, #7c7f8a);
+        }
+
+        .missing-batch-summary {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
+          padding: 8px 10px;
+          margin-bottom: 10px;
+          border: 1px solid var(--border, #27272e);
+          border-radius: 8px;
+          background: color-mix(in srgb, #fff 3%, transparent);
+          font-size: 11px;
+          color: var(--text-muted, #7c7f8a);
+        }
+        .missing-batch-summary strong { color: var(--text, #f1f2f4); }
+        .missing-batch-paused {
+          color: #fde68a;
+          font-size: 10px;
+        }
+
+    .missing-modal-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 2000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: rgba(0, 0, 0, 0.62);
+      backdrop-filter: blur(3px);
+    }
+    .missing-modal-card {
+      display: flex;
+      flex-direction: column;
+      width: min(820px, 94vw);
+      max-height: min(84vh, 840px);
+      overflow: hidden;
+      background: var(--bg-card, #18181c);
+      border: 1px solid var(--border, #27272e);
+      border-radius: 14px;
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+    }
+    .missing-modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border, #27272e);
+    }
+    .missing-modal-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text, #f1f2f4);
+    }
+    .missing-modal-title i { color: var(--accent, #6366f1); }
+    .missing-modal-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .missing-modal-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      border: 1px solid var(--border, #27272e);
+      border-radius: 7px;
+      background: color-mix(in srgb, #fff 4%, transparent);
+      color: var(--text, #f1f2f4);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .missing-modal-btn:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--accent) 22%, transparent);
+      border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    }
+    .missing-modal-btn:disabled { opacity: 0.45; cursor: default; }
+    .missing-modal-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px;
+    }
+    .missing-modal-foot {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border, #27272e);
+      background: color-mix(in srgb, #fff 2%, transparent);
+    }
+    .missing-primary-btn,
+    .missing-secondary-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .missing-primary-btn {
+      border: 1px solid color-mix(in srgb, var(--accent) 65%, transparent);
+      background: var(--accent, #6366f1);
+      color: #fff;
+    }
+    .missing-primary-btn:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--accent) 88%, #000);
+    }
+    .missing-secondary-btn {
+      border: 1px solid var(--border, #27272e);
+      background: color-mix(in srgb, #fff 4%, transparent);
+      color: var(--text, #f1f2f4);
+    }
+    .missing-secondary-btn:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+    }
+    .missing-primary-btn:disabled,
+    .missing-secondary-btn:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .missing-foot-note {
+      flex: 1;
+      min-width: 220px;
+      font-size: 11px;
+      color: var(--text-muted, #7c7f8a);
+    }
+
+    .missing-scanning,
+    .missing-empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 240px;
+      text-align: center;
+      color: var(--text-muted, #7c7f8a);
+    }
+    .missing-scanning i { font-size: 24px; color: var(--accent, #6366f1); }
+    .missing-empty strong { color: var(--text, #f1f2f4); font-size: 16px; }
+    .missing-empty span { max-width: 460px; font-size: 12px; }
+    .missing-error {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 14px;
+      border: 1px solid color-mix(in srgb, #ef4444 55%, transparent);
+      border-radius: 10px;
+      background: color-mix(in srgb, #ef4444 12%, transparent);
+      color: #fecaca;
+      font-size: 13px;
+    }
+    .missing-error i { margin-top: 2px; }
+    .missing-error span { flex: 1; }
+    .missing-error .missing-modal-btn {
+      flex: 0 0 auto;
+      color: #fecaca;
+      border-color: color-mix(in srgb, #ef4444 55%, transparent);
+    }
+
+    .missing-summary {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .missing-folder {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      min-width: 260px;
+    }
+    .missing-folder > i {
+      margin-top: 3px;
+      color: var(--accent, #6366f1);
+    }
+    .missing-folder div {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .missing-folder strong { font-size: 13px; color: var(--text, #f1f2f4); }
+    .missing-folder code {
+      font-size: 11px;
+      color: var(--text-muted, #7c7f8a);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .missing-stats {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--text-muted, #7c7f8a);
+    }
+    .missing-stats strong { color: var(--text, #f1f2f4); }
+
+    .missing-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .missing-row {
+      display: grid;
+      grid-template-columns: 16px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: color-mix(in srgb, #fff 3%, transparent);
+    }
+    .missing-row:hover {
+      background: color-mix(in srgb, var(--accent) 8%, transparent);
+      border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+    }
+    .missing-row.is-pending {
+      background: color-mix(in srgb, #f59e0b 7%, transparent);
+    }
+    .missing-row > i {
+      font-size: 12px;
+      color: var(--text-muted, #7c7f8a);
+    }
+    .missing-row.is-pending > i { color: #f59e0b; }
+    .missing-row-main {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .missing-row-main strong {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text, #f1f2f4);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .missing-row-main > span {
+      font-size: 11px;
+      color: var(--text-muted, #7c7f8a);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .missing-row-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 10px;
+      color: var(--text-muted, #7c7f8a);
+      white-space: nowrap;
+    }
+    .missing-status {
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .missing-status-ready {
+      color: #86efac;
+      background: color-mix(in srgb, #10b981 18%, transparent);
+    }
+    .missing-status-queued,
+        .missing-status-active {
+          color: #fde68a;
+          background: color-mix(in srgb, #f59e0b 18%, transparent);
+        }
+        .missing-status-uploading {
+          color: #bfdbfe;
+          background: color-mix(in srgb, #3b82f6 20%, transparent);
+        }
+        .missing-status-completed {
+          color: #bbf7d0;
+          background: color-mix(in srgb, #22c55e 20%, transparent);
+        }
+        .missing-status-failed,
+        .missing-status-onHold {
+          color: #fecaca;
+          background: color-mix(in srgb, #ef4444 20%, transparent);
+        }
+        .missing-status-excluded {
+          color: #cbd5e1;
+          background: color-mix(in srgb, #64748b 25%, transparent);
+        }
+        .missing-row-error {
+          max-width: 240px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: #fca5a5;
+        }
+        .missing-more {
+      display: flex;
+      justify-content: center;
+      padding: 14px 0 2px;
+    }
+    .missing-warning {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 12px 0 0;
+      font-size: 11px;
+      color: #fde68a;
+    }
+    .missing-minimized-chip {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 2001;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--bg-card, #18181c) 96%, transparent);
+      color: var(--text, #f1f2f4);
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+    }
+    .missing-minimized-chip i { color: var(--accent, #6366f1); }
+
+    @media (max-width: 680px) {
+      .missing-modal-card {
+        width: 100%;
+        max-height: 90vh;
+      }
+      .missing-modal-overlay { padding: 8px; }
+      .missing-row {
+        grid-template-columns: 14px minmax(0, 1fr);
+      }
+      .missing-row-meta {
+        grid-column: 2;
+        justify-content: flex-start;
+        flex-wrap: wrap;
+        gap: 6px 10px;
+      }
+      .missing-foot-note { width: 100%; min-width: 0; }
+      .missing-summary { display: block; }
+      .missing-stats { margin-top: 10px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .missing-modal-btn,
+      .missing-primary-btn,
+      .missing-secondary-btn,
+      .missing-minimized-chip,
+      .missing-row {
+        transition: none !important;
+      }
+    }
+  </style>
 
