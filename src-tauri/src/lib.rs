@@ -4,6 +4,7 @@
 
 mod config;
 mod db;
+mod db_normalization;
 mod deletion;
 mod squad_planner;
 mod external;
@@ -1420,6 +1421,18 @@ pub fn run() {
             // Migrate legacy history.json → SQLite on first launch after update.
             // One-time, fast (single transaction). Emits "history-migration" for UI toast.
             let _ = crate::db::migrate_from_json_if_needed(app.handle());
+                        match crate::db_normalization::migrate_legacy_shelf_if_needed(app.handle()) {
+                                        Ok(report) => println!(
+                                            "Database normalization shelf migration: migrated={}, folders={}, entries={}, feed={}, deleted={}, min_fight={}",
+                                            report.migrated,
+                                            report.folders,
+                                            report.folder_entries,
+                                            report.feed_items,
+                                            report.deleted_paths,
+                                            report.min_fight_skips
+                                        ),
+                                        Err(e) => eprintln!("Database normalization shelf migration failed: {e}"),
+                                    }
             // Populate the in-memory history file-path set from the persisted store
             // (SQLite now, JSON fallback) so `already_in_history()` stays O(1).
             crate::config::load_history_into_set(app.handle());
