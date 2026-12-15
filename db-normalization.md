@@ -1,7 +1,7 @@
 # Database Normalization Audit & Plan
 
 Branch: `db-normalization`  
-Status: Phase 1 implemented on `db-normalization` (schema + one-time shadow backfill); legacy config remains the source of truth. Phase 2 is not switched yet.
+Status: Phase 1 implemented on `db-normalization` (schema + one-time shadow backfill); legacy config remains the source of truth. Phase 2 is not switched yet. Partial Phase 2: Feed reseeding now resolves paths case-insensitively; the Feed table (`feed_items`) is the source of truth, while Feed reads/writes are still filtered against History/Folders for compatibility.
 
 ## 0. The rule this plan must respect
 
@@ -60,11 +60,12 @@ Consequence: a favorite toggle, note add/delete, rank change, or status update c
 
 ### Upload Feed
 
-- The Feed is in-memory (`uploads`) and is persisted only as an ordered list of paths in `feed.json`.
+- The Feed is in-memory (`uploads`) and is persisted as an ordered list of paths in `feed_items` (SQL, with `feed.json` as the pre-migration fallback).
 - On startup, `reseedFeed()` resolves those paths against History and drops paths that:
   - are in the deleted set,
   - live in a Folder/Subfolder,
   - or no longer exist in History.
+- Path matching is case-insensitive and slash-normalized via `canonicalPath()`; this is required because `feed_items` stores paths in one case while History uses another.
 - Current Feed is therefore not independent: it is filtered by History and Folders, and it stores only paths, not a full record.
 
 If Feed is meant to be its own store, it needs its own entry table and its own lifecycle. It should not be silently filtered away because a log moved to a Folder or disappeared from History.
@@ -212,7 +213,7 @@ Do not put caches, EVTC files, or HTML reports in these tables.
 
 - Added `src-tauri/src/db_normalization.rs` with the `folders`, `folder_entries`, `feed_items`, `deleted_paths`, and `min_fight_skips` tables, plus a startup one-time backfill guarded by `history_meta.db_normalization_v1`.
 - The backfill reads the current `config.json` folders/subfolders, `feed.json`, `deleted_paths.json`, and `min_fight_skipped.json`; it never rewrites or deletes the legacy JSON.
-- Live verification on the current install: 9 roots, 18 subfolders, 916 folder entries, 0 feed items, 4,597 deleted paths, 386 min-fight skips. Every folder's position/path list matches `config.json` exactly; the 3 orphan entries remain present as full snapshots.
+- Live verification on the current install: 9 roots, 18 subfolders, 916 folder entries, 1 feed item, 4,597 deleted paths, 386 min-fight skips. Every folder's position/path list matches `config.json` exactly; the 3 orphan entries remain present as full snapshots.
 - Restart is idempotent: the second run reports `migrated=false` and does not duplicate rows.
 - `cargo test --lib`: 106 passed, 0 failed, 8 ignored. `npm run check`: 0 errors, 0 warnings.
 - Remaining Phase 2 work: switch folder/Feed reads and writes to SQL, remove the History/Folder filters from Feed reseeding, update rank/delete/move operations, and test the full independence matrix. Legacy JSON stays untouched for rollback.
@@ -221,7 +222,7 @@ Do not put caches, EVTC files, or HTML reports in these tables.
 
 1. Implement repository/service functions for folders, Feed, deleted paths, and min-fight skips.
 2. Move folder create/rename/delete/add/move/remove operations to SQL with transactions.
-3. Move Feed order/add/remove operations to SQL; remove the History/Folder filters from Feed reseeding.
+3. Move Feed order/add/remove operations to SQL; Feed order is already SQL-backed. Full independence still requires removing the History/Folder filters from Feed reseeding.
 4. Update History edits to stop patching folder copies. If explicit sync is added, make it a user action.
 5. Update deletion commands:
    - delete History → only History;

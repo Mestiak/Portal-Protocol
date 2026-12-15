@@ -803,6 +803,11 @@ mod tests {
 /// removal would re-trigger the watcher and re-add the same path. We remember
 /// deleted paths here and skip re-detected ones at queue time.
 pub fn load_deleted_paths(app: &AppHandle) -> std::collections::HashSet<String> {
+    match crate::db_normalization::load_deleted_paths_db(app) {
+        Ok(Some(paths)) => return paths,
+        Ok(None) => {}
+        Err(e) => eprintln!("Failed to read deleted paths from SQLite, using JSON: {e}"),
+    }
     let path = get_deleted_paths_path(app);
     if path.exists() {
         if let Ok(content) = fs::read_to_string(path) {
@@ -819,6 +824,11 @@ pub fn save_deleted_paths(
     app: &AppHandle,
     paths: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
+    match crate::db_normalization::save_deleted_paths_db(app, paths) {
+        Ok(Some(())) => return Ok(()),
+        Ok(None) => {}
+        Err(e) => return Err(e),
+    }
     let path = get_deleted_paths_path(app);
     let normalized_paths: std::collections::HashSet<String> =
         paths.iter().map(|s| normalize_path(s)).collect();
@@ -892,6 +902,17 @@ pub fn get_feed_path(app: &AppHandle) -> PathBuf {
 
 /// Load the current upload-feed file paths (for the Feed tab) from disk.
 pub fn load_feed(app: &AppHandle) -> Vec<String> {
+    match crate::db_normalization::load_feed_db(app) {
+        Ok(Some(paths)) => {
+            let mut seen = std::collections::HashSet::new();
+            return paths
+                .into_iter()
+                .filter(|p| seen.insert(p.clone()))
+                .collect();
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("Failed to read feed order from SQLite, using JSON: {e}"),
+    }
     let path = get_feed_path(app);
     if path.exists() {
         if let Ok(content) = fs::read_to_string(path) {
@@ -910,6 +931,11 @@ pub fn load_feed(app: &AppHandle) -> Vec<String> {
 
 /// Persist the feed file paths to feed.json.
 pub fn save_feed(app: &AppHandle, paths: &[String]) -> Result<(), String> {
+    match crate::db_normalization::save_feed_db(app, paths) {
+        Ok(Some(())) => return Ok(()),
+        Ok(None) => {}
+        Err(e) => return Err(e),
+    }
     let path = get_feed_path(app);
     let json = serde_json::to_string(paths).map_err(|e| e.to_string())?;
     write_atomic(&path, json.as_bytes())

@@ -477,6 +477,11 @@ fn min_fight_skipped_path(app: &AppHandle) -> std::path::PathBuf {
 }
 
 fn load_min_fight_skipped(app: &AppHandle) -> Vec<String> {
+    match crate::db_normalization::load_min_fight_skips_db(app) {
+        Ok(Some(paths)) => return paths,
+        Ok(None) => {}
+        Err(e) => eprintln!("Failed to read min-fight skips from SQLite, using JSON: {e}"),
+    }
     let path = min_fight_skipped_path(app);
     fs::read_to_string(path)
         .ok()
@@ -486,6 +491,11 @@ fn load_min_fight_skipped(app: &AppHandle) -> Vec<String> {
 }
 
 fn save_min_fight_skipped(app: &AppHandle, paths: &[String]) -> Result<(), String> {
+    match crate::db_normalization::save_min_fight_skips_db(app, paths) {
+        Ok(Some(())) => return Ok(()),
+        Ok(None) => {}
+        Err(e) => return Err(e),
+    }
     let path = min_fight_skipped_path(app);
     let store = MinFightSkippedStore {
         paths: paths.to_vec(),

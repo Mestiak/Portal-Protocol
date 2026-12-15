@@ -4651,10 +4651,15 @@
     }, 600);
   }
 
+  function canonicalPath(path: string): string {
+    return path.trim().replace(/\//g, "\\").toLowerCase();
+  }
+
   function logLivesInFolder(filePath: string): boolean {
+    const key = canonicalPath(filePath);
     return sessions.some((s) =>
-      s.logs.some((l) => l.file_path === filePath) ||
-      (s.subfolders ?? []).some((sf: any) => sf.logs.some((l: any) => l.file_path === filePath))
+      s.logs.some((l) => canonicalPath(l.file_path) === key) ||
+      (s.subfolders ?? []).some((sf: any) => sf.logs.some((l: any) => canonicalPath(l.file_path) === key))
     );
   }
 
@@ -4668,13 +4673,15 @@
       return;
     }
     if (saved.length === 0) return;
-    const byPath = new Map(allHistory.map((h) => [h.file_path, h]));
+    const byPath = new Map(allHistory.map((h) => [canonicalPath(h.file_path), h]));
+    const deletedCanon = new Set([...deletedPaths].map(canonicalPath));
     const reseeded: UploadRecord[] = [];
     for (const p of saved) {
+      const key = canonicalPath(p);
       // Drop paths the user deleted, that now live in a Folder, or that no
       // longer exist in history (e.g. cleared History).
-      if (!p || deletedPaths.has(p) || logLivesInFolder(p)) continue;
-      const rec = byPath.get(p);
+      if (!p || deletedCanon.has(key) || logLivesInFolder(p)) continue;
+      const rec = byPath.get(key);
       if (rec) reseeded.push(rec);
     }
     // Cap to MAX_FEED_LOGS to match the live-feed bound.
@@ -7741,7 +7748,7 @@ async function testWebhook(wh: any) {
     </div>
   </aside>
 
-  <section class="content-area">
+    <section class="content-area">
     {#if eiRuntimeNotice}
       <div style="display:flex; align-items:center; gap:10px; padding:9px 12px; margin-bottom:10px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.4); border-radius:8px; font-size:12px; color:rgba(255,255,255,0.9);">
         <i class="fa-solid fa-triangle-exclamation" style="color:#f59e0b; font-size:14px;"></i>

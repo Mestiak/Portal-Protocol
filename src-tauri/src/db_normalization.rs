@@ -7,6 +7,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs;
 use tauri::AppHandle;
 
@@ -73,6 +74,169 @@ struct MinFightFile {
 
 fn ensure_shelf_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SHELF_SCHEMA)
+}
+
+/// Open the shelf tables only when the one-time migration has completed.
+/// Returns `Ok(None)` on an older install so callers can fall back to JSON.
+fn shelf_connection(app: &AppHandle) -> Result<Option<Connection>, String> {
+    let conn = crate::db::open_db(app).map_err(|e| e.to_string())?;
+    ensure_shelf_tables(&conn).map_err(|e| e.to_string())?;
+    let marker: Option<String> = conn
+        .query_row(
+            "SELECT value FROM history_meta WHERE key = ?1",
+            params![META_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if marker.as_deref() != Some("1") {
+        return Ok(None);
+    }
+    Ok(Some(conn))
+}
+
+/// Read the deleted-path suppression set from SQLite.
+/// `Ok(None)` means the migration has not run and the caller should use JSON.
+pub fn load_deleted_paths_db(app: &AppHandle) -> Result<Option<HashSet<String>>, String> {
+    let Some(conn) = shelf_connection(app)? else {
+        return Ok(None);
+    };
+    let mut stmt = conn
+        .prepare("SELECT log_path FROM deleted_paths")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = HashSet::new();
+    for row in rows {
+        let path = row.map_err(|e| e.to_string())?;
+        out.insert(crate::config::normalize_path(&path));
+    }
+    Ok(Some(out))
+}
+
+/// Replace the deleted-path suppression set in SQLite.
+/// `Ok(None)` means the migration has not run; the caller should use JSON.
+pub fn save_deleted_paths_db(
+    app: &AppHandle,
+    paths: &HashSet<String>,
+) -> Result<Option<()>, String> {
+    let Some(mut conn) = shelf_connection(app)? else {
+        return Ok(None);
+    };
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM deleted_paths", [])
+        .map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("INSERT INTO deleted_paths (log_path, created_at) VALUES (?1, 0)")
+            .map_err(|e| e.to_string())?;
+        for path in paths {
+            stmt.execute(params![crate::config::normalize_path(path)])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(()))
+}
+
+/// Read the min-fight skip list from SQLite.
+/// `Ok(None)` means the migration has not run and the caller should use JSON.
+pub fn load_min_fight_skips_db(app: &AppHandle) -> Result<Option<Vec<String>>, String> {
+    let Some(conn) = shelf_connection(app)? else {
+        return Ok(None);
+    };
+    let mut stmt = conn
+        .prepare("SELECT log_path FROM min_fight_skips ORDER BY log_path")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(Some(out))
+}
+
+/// Replace the min-fight skip list in SQLite.
+/// `Ok(None)` means the migration has not run; the caller should use JSON.
+pub fn save_min_fight_skips_db(
+    app: &AppHandle,
+    paths: &[String],
+) -> Result<Option<()>, String> {
+    let Some(mut conn) = shelf_connection(app)? else {
+        return Ok(None);
+    };
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM min_fight_skips", [])
+        .map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("INSERT INTO min_fight_skips (log_path, created_at) VALUES (?1, 0)")
+            .map_err(|e| e.to_string())?;
+        for path in paths {
+            stmt.execute(params![crate::config::normalize_path(path)])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(()))
+}
+
+/// Read the Upload Feed order from SQLite.
+/// `Ok(None)` means the migration has not run and the caller should use JSON.
+pub fn load_feed_db(app: &AppHandle) -> Result<Option<Vec<String>>, String> {
+    let Some(conn) = shelf_connection(app)? else {
+        return Ok(None);
+    };
+    let mut stmt = conn
+        .prepare("SELECT log_path FROM feed_items ORDER BY position, log_path")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let path = row.map_err(|e| e.to_string())?;
+        let normalized = crate::config::normalize_path(&path);
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Replace the Upload Feed order in SQLite.
+/// `Ok(None)` means the migration has not run; the caller should use JSON.
+pub fn save_feed_db(app: &AppHandle, paths: &[String]) -> Result<Option<()>, String> {
+    let Some(mut conn) = shelf_connection(app)? else {
+        return Ok(None);
+    };
+    let mut seen = HashSet::new();
+    let mut ordered: Vec<String> = Vec::new();
+    for path in paths {
+        let normalized = crate::config::normalize_path(path);
+        if seen.insert(normalized.clone()) {
+            ordered.push(normalized);
+        }
+    }
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM feed_items", [])
+        .map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("INSERT INTO feed_items (log_path, position, added_at) VALUES (?1, ?2, 0)")
+            .map_err(|e| e.to_string())?;
+        for (position, path) in ordered.iter().enumerate() {
+            stmt.execute(params![path, position as i64])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(()))
 }
 
 fn load_min_fight_paths(app: &AppHandle) -> Result<Vec<String>, String> {
