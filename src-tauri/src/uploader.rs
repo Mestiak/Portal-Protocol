@@ -58,6 +58,20 @@ pub fn set_manual_tx(tx: Sender<PathBuf>) {
 pub fn manual_tx() -> Option<Sender<PathBuf>> {
     MANUAL_TX.get().cloned()
 }
+
+pub fn is_upload_paused() -> bool {
+    upload_paused()
+}
+
+/// Snapshot the live queue as `(path, state)` pairs for the missing-log scanner.
+/// Keeps QueueItem private to uploader.rs while letting the scanner classify
+/// queued/active logs as pending instead of ready.
+pub(crate) fn queue_entries() -> Vec<(String, String)> {
+    queue_snapshot()
+        .into_iter()
+        .map(|item| (item.file_path, item.state))
+        .collect()
+}
 // log, not just the active ones. Bounded at 500 entries.
 // ─── Live concurrency gate ───────────────────────────────────────────────────
 // Re-readable at runtime so changing max_concurrent_uploads in Settings takes
@@ -86,7 +100,29 @@ static UPLOAD_QUEUE: OnceLock<Mutex<Vec<QueueItem>>> = OnceLock::new();
 struct QueueItem {
     file_path: String,
     file_name: String,
-    state: String, // "queued" | "active" | "done" | "skipped"
+    state: String, // "queued" | "active" | "done" | "skipped" | "failed" | "onhold" | "processing"
+}
+
+/// Map a final UploadRecord status to the queue badge outcome.
+fn outcome_from_status(status: &str) -> UploadOutcome {
+    match status {
+        "Completed" | "Duplicate" => UploadOutcome::Completed,
+        "Processing" => UploadOutcome::Processing,
+        "On Hold" => UploadOutcome::OnHold,
+        _ => UploadOutcome::Failed,
+    }
+}
+
+/// Final outcome of one upload, used to render the correct queue badge after
+/// `upload_file` returns. Early exits and the normal end of the function both
+/// produce one of these so a failed upload never looks like a finished success.
+enum UploadOutcome {
+    Completed,
+    Failed,
+    Skipped,
+    OnHold,
+    Processing,
+    Cancelled,
 }
 
 fn queue_snapshot() -> Vec<QueueItem> {
@@ -168,6 +204,86 @@ fn queue_mark_skipped(fp: &str, app: &AppHandle) {
     schedule_queue_prune(fp, emit_app);
 }
 
+/// Mark a terminal upload failure. Keeps the row in the drawer so the user sees
+/// the retry button/error instead of the upload silently disappearing.
+fn queue_mark_failed(fp: &str, app: &AppHandle) {
+    {
+        let map = UPLOAD_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+        let mut g = map.lock().unwrap();
+        if let Some(it) = g.iter_mut().find(|i| i.file_path == fp) {
+            it.state = "failed".into();
+        } else {
+            g.push(QueueItem {
+                file_path: fp.to_string(),
+                file_name: String::new(),
+                state: "failed".into(),
+            });
+        }
+    }
+    emit_queue(app);
+    let fp = fp.to_string();
+    let emit_app = app.clone();
+    schedule_queue_prune(fp, emit_app);
+}
+
+/// Mark an upload parked by an outage/retryable condition (On Hold).
+fn queue_mark_onhold(fp: &str, app: &AppHandle) {
+    {
+        let map = UPLOAD_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+        let mut g = map.lock().unwrap();
+        if let Some(it) = g.iter_mut().find(|i| i.file_path == fp) {
+            it.state = "onhold".into();
+        } else {
+            g.push(QueueItem {
+                file_path: fp.to_string(),
+                file_name: String::new(),
+                state: "onhold".into(),
+            });
+        }
+    }
+    emit_queue(app);
+    let fp = fp.to_string();
+    let emit_app = app.clone();
+    schedule_queue_prune(fp, emit_app);
+}
+
+/// Mark a log still waiting for Elite Insights server-side (dps.report accepted
+/// but JSON not ready yet). The upload itself succeeded, so the row is blue and
+/// labeled Processing, not Failed.
+fn queue_mark_processing(fp: &str, app: &AppHandle) {
+    {
+        let map = UPLOAD_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+        let mut g = map.lock().unwrap();
+        if let Some(it) = g.iter_mut().find(|i| i.file_path == fp) {
+            it.state = "processing".into();
+        } else {
+            g.push(QueueItem {
+                file_path: fp.to_string(),
+                file_name: String::new(),
+                state: "processing".into(),
+            });
+        }
+    }
+    emit_queue(app);
+    let fp = fp.to_string();
+    let emit_app = app.clone();
+    schedule_queue_prune(fp, emit_app);
+}
+
+/// Apply an `UploadOutcome` to the live queue so the badge always matches what
+/// happened: success -> Completed, server-side processing -> Processing,
+/// retryable outage -> On Hold, skipped -> Skipped, failure -> Failed.
+fn finish_queue(fp: &str, app: &AppHandle, outcome: UploadOutcome) {
+    match outcome {
+        UploadOutcome::Completed => queue_mark_done(fp, app),
+        UploadOutcome::Processing => queue_mark_processing(fp, app),
+        UploadOutcome::OnHold => queue_mark_onhold(fp, app),
+        UploadOutcome::Skipped => queue_mark_skipped(fp, app),
+        UploadOutcome::Failed => queue_mark_failed(fp, app),
+        UploadOutcome::Cancelled => queue_remove(fp),
+    }
+}
+
 // Emit a small queue-status event so the UI re-renders without polling.
 fn emit_queue(app: &AppHandle) {
     let _ = app.emit(
@@ -209,7 +325,8 @@ fn schedule_queue_prune(fp: String, app: AppHandle) {
             };
             match still_terminal {
                 // Still terminal; prune once the batch is idle OR we hit the hard cap.
-                Some(s) if s == "done" || s == "skipped" => {
+                Some(s)
+                                    if matches!(s.as_str(), "done" | "skipped" | "failed" | "onhold") => {
                     if !has_live || ticks >= QUEUE_MAX_HOLD_TICKS {
                         queue_remove(&fp);
                         emit_queue(&app);
@@ -2716,31 +2833,45 @@ pub async fn start_upload_loop(
     // Track queue: anything sitting in either channel is "pending". We seed the
     // live queue from what's buffered, then keep it updated as items promote.
     // Drain BOTH channels. Manual uploads (drag/picker/re-upload) are tagged so
-    // `upload_file` can exempt them from the sub-min-time auto-skip. We select on
-    // both receivers so neither starves the other.
+    // `upload_file` can exempt them from the sub-min-time auto-skip. Missing-log
+    // batches are serialized by their own task and do not use this channel.
     loop {
         tokio::select! {
             // Auto (watcher) path — subject to the min-time skip.
             maybe_path = rx.recv() => {
                 let path = match maybe_path { Some(p) => p, None => break };
-                spawn_upload(&app, &client, path, false).await;
-            }
-            // Manual path — never auto-skipped.
-            maybe_path = manual_rx.recv() => {
-                let path = match maybe_path { Some(p) => p, None => continue };
-                spawn_upload(&app, &client, path, true).await;
+                spawn_upload(&app, &client, path, false, true).await;
+                            }
+                            // Manual path — never auto-skipped.
+                            maybe_path = manual_rx.recv() => {
+                                let path = match maybe_path { Some(p) => p, None => continue };
+                                spawn_upload(&app, &client, path, true, false).await;
             }
         }
     }
 }
 
-/// Helper: enqueue one upload, respecting the concurrency semaphore.
-async fn spawn_upload(app: &AppHandle, client: &reqwest::Client, path: PathBuf, manual: bool) {
+/// Enqueue one upload and return a handle that completes when the upload task
+/// finishes. The missing-log batch awaits that handle so it never runs two
+/// uploads concurrently; the normal upload loop ignores the handle.
+pub(crate) async fn spawn_upload(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    path: PathBuf,
+    manual: bool,
+    check_min_fight: bool,
+) -> tauri::async_runtime::JoinHandle<()> {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+
+    // A manual upload is an explicit user choice: clear any earlier automatic
+    // min-fight skip so it is not hidden from the missing-log list.
+    if manual {
+        let _ = crate::missing_logs::clear_min_fight_skipped(app, &file_path);
+    }
 
     // Dedup guard: if this file is already in-flight (queued/active) in the
     // live queue, don't re-process it — a re-triggered spawn (watcher re-scan,
@@ -2754,8 +2885,8 @@ async fn spawn_upload(app: &AppHandle, client: &reqwest::Client, path: PathBuf, 
             .unwrap();
         if let Some(it) = g.iter().find(|i| i.file_path == file_path) {
             if it.state == "queued" || it.state == "active" {
-                return;
-            }
+                            return tauri::async_runtime::spawn(async {});
+                        }
         }
     }
 
@@ -2791,9 +2922,9 @@ async fn spawn_upload(app: &AppHandle, client: &reqwest::Client, path: PathBuf, 
         .iter()
         .any(|r| r.file_path == file_path && r.status == "On Hold");
     if already_in_history(&file_path) && !is_on_hold_recovery {
-        emit_skipped(app, &file_path, &file_name);
-        return;
-    }
+            emit_skipped(app, &file_path, &file_name);
+            return tauri::async_runtime::spawn(async {});
+        }
 
     // 4) Grab a concurrency slot. For logs past the cap this blocks here, so
     //    they stay "queued" in the pill until a slot frees — that's the point.
@@ -2812,39 +2943,37 @@ async fn spawn_upload(app: &AppHandle, client: &reqwest::Client, path: PathBuf, 
         )
         .await
         {
-            Ok(Ok(p)) => p,
-            _ => {
-                queue_mark_done(&file_path, &emit_handle);
-                return;
-            }
-        };
-        // Now we actually hold a slot -> flip to "active" so the pill reflects reality.
-        queue_upsert(QueueItem {
-            file_path: file_path.clone(),
-            file_name: file_name.clone(),
-            state: "active".into(),
-        });
-        emit_queue(&emit_handle);
-        tauri::async_runtime::spawn(async move {
-            let _permit = permit;
-            upload_file(app_clone, client_ref, path, manual).await;
-            // Keep completed logs visible (marked "done") so the drawer shows the
-            // whole batch the user dragged — they're pruned after a short retention.
-            queue_mark_done(&fp_key, &emit_handle);
-        });
-    } else {
-        queue_upsert(QueueItem {
-            file_path: file_path.clone(),
-            file_name: file_name.clone(),
-            state: "active".into(),
-        });
-        emit_queue(&emit_handle);
-        tauri::async_runtime::spawn(async move {
-            upload_file(app_clone, client_ref, path, manual).await;
-            queue_mark_done(&fp_key, &emit_handle);
-        });
-    }
-}
+                    Ok(Ok(p)) => p,
+                    _ => {
+                        queue_mark_done(&file_path, &emit_handle);
+                        return tauri::async_runtime::spawn(async {});
+                    }
+                };
+                // Now we actually hold a slot -> flip to "active" so the pill reflects reality.
+                queue_upsert(QueueItem {
+                    file_path: file_path.clone(),
+                    file_name: file_name.clone(),
+                    state: "active".into(),
+                });
+                emit_queue(&emit_handle);
+                return tauri::async_runtime::spawn(async move {
+                                    let _permit = permit;
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
+                                    finish_queue(&fp_key, &emit_handle, outcome);
+                                });
+                            } else {
+                                queue_upsert(QueueItem {
+                                    file_path: file_path.clone(),
+                                    file_name: file_name.clone(),
+                                    state: "active".into(),
+                                });
+                                emit_queue(&emit_handle);
+                                return tauri::async_runtime::spawn(async move {
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
+                                    finish_queue(&fp_key, &emit_handle, outcome);
+                                });
+                            }
+        }
 
 /// After dps.report accepts an upload but Elite Insights hasn't finished
 /// (`jsonAvailable: false`), the record is parked in terminal "Processing" state with
@@ -3134,17 +3263,30 @@ async fn wait_for_file_stability(path: &std::path::Path) {
 
 // ─── Per-file upload logic ────────────────────────────────────────────────────
 
-async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, manual: bool) {
+fn is_min_fight_duration(duration_seconds: Option<f64>, min_log_seconds: f64) -> bool {
+    min_log_seconds > 0.0
+        && duration_seconds
+            .map(|d| d > 0.0 && d < min_log_seconds)
+            .unwrap_or(false)
+}
+
+async fn upload_file(
+    app: AppHandle,
+    client: reqwest::Client,
+    path: PathBuf,
+    manual: bool,
+    check_min_fight: bool,
+) -> UploadOutcome {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_default();
     if is_cancelled(&file_path) {
-        clear_cancelled(&file_path);
-        queue_remove(&file_path);
-        return;
-    }
+            clear_cancelled(&file_path);
+            queue_remove(&file_path);
+            return UploadOutcome::Cancelled;
+        }
 
     let file_mod_time = std::fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -3155,7 +3297,9 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
         })
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
-    // Helper for shared file reading on Windows
+            let cfg = crate::config::load_config(&app);
+
+            // Helper for shared file reading on Windows
     fn read_file_shared(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         use std::fs::OpenOptions;
         let mut options = OpenOptions::new();
@@ -3172,9 +3316,36 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
     }
 
     // 1. Wait for stability first, so the file has been fully written by ArcDPS.
-    wait_for_file_stability(&path).await;
+        wait_for_file_stability(&path).await;
 
-    // 2. Read file bytes
+        // 1b. In-flight min-fight check: read only the header/first-last events.
+        //     If the log is too short, skip it before reading/uploading the body.
+        if check_min_fight && !manual && cfg.min_log_seconds > 0.0 {
+            if let Some(duration) = evtc_parser::parse_duration_file(&path) {
+                if is_min_fight_duration(Some(duration), cfg.min_log_seconds) {
+                    let _ = crate::missing_logs::mark_min_fight_skipped(&app, &file_path);
+                    let _ = app.emit(
+                        "upload-status",
+                        serde_json::json!({
+                            "file_name": file_name,
+                            "file_path": file_path,
+                            "status": "Skipped",
+                            "stage": "Skipped",
+                            "success": false,
+                            "duration": duration,
+                            "error_msg": format!(
+                                "Min fight: {:.1}s (limit {:.0}s)",
+                                duration, cfg.min_log_seconds
+                            ),
+                        }),
+                    );
+                    queue_mark_skipped(&file_path, &app);
+                    return UploadOutcome::Skipped;
+                }
+            }
+        }
+
+        // 2. Read file bytes
     let mut file_bytes_opt: Option<Vec<u8>> = None;
     for _ in 0..5 {
         match read_file_shared(&path) {
@@ -3260,12 +3431,12 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
                 "Could not read file (locked or empty)", diag.likely_cause
             ));
             let _ = crate::config::add_to_history(&app, record.clone());
-            let _ = app.emit("upload-status", record.clone());
-            // Emit diagnostics for debugging
-            let _ = app.emit("upload-diagnostics", diag);
-            return;
-        }
-    };
+                        let _ = app.emit("upload-status", record.clone());
+                        // Emit diagnostics for debugging
+                        let _ = app.emit("upload-diagnostics", diag);
+                        return UploadOutcome::Failed;
+                    }
+                };
 
     // Pre-emptive skip check: Parse duration locally and check min fight time.
     // NOTE: a MANUAL upload (drag/picker/re-upload) is exempt — the user explicitly
@@ -3276,15 +3447,24 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
     // too-short log, but we do NOT persist it to deleted_paths — only skip this
     // event. Persisting here is what created the silent ban loop.
     let local_duration = evtc_parser::parse_full_fight_duration(&file_bytes)
-        .or_else(|| evtc_parser::parse_duration(&file_bytes));
+            .or_else(|| evtc_parser::parse_duration(&file_bytes));
 
-    let cfg = crate::config::load_config(&app);
-    if !manual && cfg.min_log_seconds > 0.0 {
+        if !manual && cfg.min_log_seconds > 0.0 {
         if let Some(d) = local_duration {
             if d > 0.0 && d < cfg.min_log_seconds {
-                // Too short for an auto upload: skip THIS event only (no blacklist).
-                return;
-            }
+                            // Too short for an auto upload: skip THIS event only (no blacklist).
+                            // Emit a terminal Skipped record so the missing batch can show why
+                            // this file did not upload, and keep the queue entry from lingering
+                            // in "active".
+                            record.status = "Skipped".to_string();
+                            record.error_msg = Some(format!(
+                                "Min fight: {:.1}s (limit {:.0}s)",
+                                d, cfg.min_log_seconds
+                            ));
+                            let _ = app.emit("upload-status", record.clone());
+                                                        queue_mark_skipped(&file_path, &app);
+                                                        return UploadOutcome::Skipped;
+                                                    }
         }
     }
 
@@ -3381,12 +3561,12 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
                                 .to_string(),
                         );
             let _ = app.emit("upload-status", record.clone());
-            let _ = app.emit("upload-diagnostics", diag);
-            return;
-        }
-    };
+                        let _ = app.emit("upload-diagnostics", diag);
+                        return UploadOutcome::Failed;
+                    }
+                };
 
-    // Capture parse errors in diagnostics
+                // Capture parse errors in diagnostics
     let local_players = match &local_players_result {
         Err(e) => {
             diag.parse_players_error = Some(e.clone());
@@ -3398,10 +3578,10 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
                 e, diag.likely_cause
             ));
             let _ = app.emit("upload-status", record.clone());
-            let _ = app.emit("upload-diagnostics", diag);
-            return;
-        }
-        Ok(players) => players
+                        let _ = app.emit("upload-diagnostics", diag);
+                        return UploadOutcome::Failed;
+                    }
+                    Ok(players) => players
             .iter()
             .map(|p| PlayerInfo {
                 display_name: p.character_name.clone(),
@@ -3612,10 +3792,10 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
             }
         }
         let _ = app.emit("upload-diagnostics", diag);
-        return;
-    }
+                return UploadOutcome::OnHold;
+            }
 
-    record.stage = Some("Uploading".to_string());
+            record.stage = Some("Uploading".to_string());
     if ei_join_handle.is_none() {
         record.ei_done = None;
         record.upload_done = None;
@@ -3659,11 +3839,11 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
         record.diagnostics = Some(diag.clone());
         let _ = crate::config::add_to_history(&app, record.clone());
         let _ = app.emit("upload-status", record.clone());
-        let _ = app.emit("upload-diagnostics", diag);
-        return;
-    }
+                let _ = app.emit("upload-diagnostics", diag);
+                return UploadOutcome::Failed;
+            }
 
-    // ── Step 3: Upload to dps.report ─────────────────────────────────────────
+            // ── Step 3: Upload to dps.report ─────────────────────────────────────────
     // Global-outage short-circuit (Approach B). If the periodic dps.report health
     // check flagged a confirmed outage, skip the doomed network POST entirely and
     // park the log as On Hold. The local EVTC parse already populated boss/HP%/time/
@@ -3707,8 +3887,9 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
         record.diagnostics = Some(diag.clone());
         let _ = crate::config::add_to_history(&app, record.clone());
         let _ = app.emit("upload-status", record.clone());
-        return;
+        return UploadOutcome::OnHold;
     }
+
     record.stage = Some("Uploading".to_string());
     // user opted out (use_backup_dps == false) — in which case we never route there.
     let use_backup = config.use_backup_dps;
@@ -4576,20 +4757,20 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
     let _ = app.emit("upload-diagnostics", diag);
 
     // Defer Wingman import until a terminal state, and only when Wingman is enabled.
-    if !config.wingman_enabled {
-        return;
-    }
-    let is_terminal = matches!(record.status.as_str(), "Completed" | "Failed" | "On Hold");
-    if !is_terminal {
-        return;
-    }
-    // Convergences and Story logs (and WvW) are not valid Wingman logs.
-    let skip_wingman = record.is_convergence == Some(true)
-        || record.is_story == Some(true)
-        || record.is_wvw == Some(true);
-    if skip_wingman {
-        return;
-    }
+        if !config.wingman_enabled {
+            return outcome_from_status(&record.status);
+        }
+        let is_terminal = matches!(record.status.as_str(), "Completed" | "Failed" | "On Hold");
+        if !is_terminal {
+            return outcome_from_status(&record.status);
+        }
+        // Convergences and Story logs (and WvW) are not valid Wingman logs.
+        let skip_wingman = record.is_convergence == Some(true)
+            || record.is_story == Some(true)
+            || record.is_wvw == Some(true);
+        if skip_wingman {
+            return outcome_from_status(&record.status);
+        }
     if let Some(ref permalink) = record.url {
         let permalink = permalink.clone();
         let mut rec = record.clone();
@@ -4704,13 +4885,21 @@ async fn upload_file(app: AppHandle, client: reqwest::Client, path: PathBuf, man
                         || r.wingman_status.as_deref() == Some("in_progress"))
             });
             if !already {
-                tauri::async_runtime::spawn(async move {
-                    let _ = crate::wingman_raw_upload(app_clone, fp).await;
-                });
+                            tauri::async_runtime::spawn(async move {
+                                let _ = crate::wingman_raw_upload(app_clone, fp).await;
+                            });
+                        }
+                    }
+                }
+
+                let outcome = match record.status.as_str() {
+                    "Completed" | "Duplicate" => UploadOutcome::Completed,
+                    "Processing" => UploadOutcome::Processing,
+                    "On Hold" => UploadOutcome::OnHold,
+                    _ => UploadOutcome::Failed,
+                };
+                outcome
             }
-        }
-    }
-}
 
 // ─── Local EVTC parsing ───────────────────────────────────────────────────────
 
@@ -6603,9 +6792,11 @@ fn prune_backups(dir: &std::path::Path, keep: usize) {
 /// Force-close the main window from the backend (bypasses JS close-requested flow).
 #[tauri::command]
 pub async fn force_close_window(app: AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("main") {
-        w.destroy().map_err(|e| e.to_string())?;
-    }
+    // `destroy()` needs the core:window:allow-destroy permission, which the
+    // app's capabilities don't grant, so the Close button left the process
+    // alive after showing the backup modal. Exit the process instead; the
+    // frontend already ran the backup before enabling this button.
+    app.exit(0);
     Ok(())
 }
 
@@ -7051,6 +7242,21 @@ pub fn shape_log_stats(json: &Value) -> LogStats {
         players,
         targets,
         total_dps,
+    }
+}
+
+#[cfg(test)]
+mod min_fight_duration_tests {
+    use super::is_min_fight_duration;
+
+    #[test]
+    fn min_fight_threshold_boundaries() {
+        assert!(is_min_fight_duration(Some(11.999), 12.0));
+        assert!(!is_min_fight_duration(Some(12.0), 12.0));
+        assert!(is_min_fight_duration(Some(1.0), 2.0));
+        assert!(!is_min_fight_duration(Some(2.0), 2.0));
+        assert!(!is_min_fight_duration(None, 12.0));
+        assert!(!is_min_fight_duration(Some(0.0), 12.0));
     }
 }
 

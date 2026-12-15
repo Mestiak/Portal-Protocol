@@ -118,6 +118,8 @@ SaveOutJSON=true
 IndentJSON=false
 SaveOutTrace=false
 ParseCombatReplay=true
+# Keep raw JSON uncompressed: Portal Protocol reads <input>_...json directly.
+CompressRaw=false
 `;
   const htmlConf = `# Portal Protocol - EI config for on-demand HTML report generation.
 SaveOutHTML=true
@@ -128,6 +130,8 @@ SaveOutTrace=false
 ParseCombatReplay=true
 HtmlExternalScripts=false
 HtmlCompressJson=false
+# Keep raw JSON uncompressed: Portal Protocol reads <input>_...json directly.
+CompressRaw=false
 `;
   fs.writeFileSync(path.join(settingsDir, 'portal_protocol.conf'), uploadConf);
   fs.writeFileSync(path.join(settingsDir, 'portal_protocol_html.conf'), htmlConf);
