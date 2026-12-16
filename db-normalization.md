@@ -1,7 +1,7 @@
 # Database Normalization Audit & Plan
 
 Branch: `db-normalization`  
-Status: Phase 1 implemented on `db-normalization` (schema + one-time shadow backfill); legacy config remains the source of truth. Phase 2 is not switched yet. Partial Phase 2: Feed reseeding now resolves paths case-insensitively; the Feed table (`feed_items`) is the source of truth, while Feed reads/writes are still filtered against History/Folders for compatibility.
+Status: Phase 1 implemented (schema + one-time shadow backfill). Phase 2 is partially switched: SQL is authoritative for Folders, Feed snapshots, deleted paths, and min-fight skips. Feed reads/writes persist ordered `UploadRecord` snapshots, and Feed reseeding no longer filters by History/Folder membership; missing snapshots render as explicit “Missing from History” rows. Deleting History + its file no longer removes the Feed snapshot. Min-fight skip rows keep their duration/limit metadata; the JSON mirror stays paths-only. Legacy JSON/config mirrors remain for rollback. History still uses full snapshot writes; Phase 3 cleanup is not started.
 
 ## 0. The rule this plan must respect
 
@@ -25,9 +25,9 @@ Measured from the local app data (aggregate counts/sizes only; no log contents o
 | Folders/Subfolders | `config.json` with full `UploadRecord` objects embedded | 9 folders, 18 subfolders, 916 log entries; config ~7.77 MB | Move to own tables in `history.db` |
 | External logs | `history.db` → `external_logs` | 4 rows | Keep; small and related |
 | Squad Planner | `history.db` → `squad_plans`, `squad_subgroups`, `squad_slots`, `slot_roles` | 2 plans, 2 subgroups, 10 slots, 14 roles | Keep; already relational and small |
-| Upload Feed order | `feed.json` | 3 paths; ~223 bytes | Make an explicit Feed table if Feed is to be independent |
-| Deleted-path suppression | `deleted_paths.json` | 4,555 paths; ~343 KB | Move to a table; nearly history-sized and whole-file rewrites |
-| Min-fight skips | `min_fight_skipped.json` | 187 paths; ~14 KB | Move to a table; grows and whole-file rewrites |
+| Upload Feed order | `feed.json` | 2 paths; ~223 bytes | Make an explicit Feed table if Feed is to be independent |
+| Deleted-path suppression | `deleted_paths.json` | 4,598 paths; ~343 KB | Move to a table; nearly history-sized and whole-file rewrites |
+| Min-fight skips | `min_fight_skipped.json` | 386 paths; size grows | Move to a table; grows and whole-file rewrites |
 | EI raw/parsed caches | Files under cache dirs | variable | Not database data; disposable blobs |
 | HTML reports | Files | ~4 MB each | Not database data |
 | EVTC logs themselves | Files | — | Never in the database |
@@ -62,11 +62,11 @@ Consequence: a favorite toggle, note add/delete, rank change, or status update c
 
 - The Feed is in-memory (`uploads`) and is persisted as an ordered list of paths in `feed_items` (SQL, with `feed.json` as the pre-migration fallback).
 - On startup, `reseedFeed()` resolves those paths against History and drops paths that:
-  - are in the deleted set,
-  - live in a Folder/Subfolder,
-  - or no longer exist in History.
+  - are in the deleted set, or
+  - no longer exist in History.
+  Folder membership is intentionally not a filter: Feed and Folders are independent stores.
 - Path matching is case-insensitive and slash-normalized via `canonicalPath()`; this is required because `feed_items` stores paths in one case while History uses another.
-- Current Feed is therefore not independent: it is filtered by History and Folders, and it stores only paths, not a full record.
+- Current Feed is therefore not independent: it is filtered by History, and it stores only paths, not a full record.
 
 If Feed is meant to be its own store, it needs its own entry table and its own lifecycle. It should not be silently filtered away because a log moved to a Folder or disappeared from History.
 
@@ -206,17 +206,22 @@ Do not put caches, EVTC files, or HTML reports in these tables.
 2. Backfill folders/subfolders from `config.json` into `folders`/`folder_entries`, preserving all 916 entries and the 3 orphans via `entry_json`.
 3. Backfill Feed order from `feed.json` into `feed_items`; do not filter by History/Folders.
 4. Backfill `deleted_paths` and `min_fight_skips`.
-5. Verify counts: 9 roots, 18 subfolders, 916 folder entries, 3 orphans preserved, Feed 3 paths, 4,555 deleted paths, 187 min-fight skips.
+5. Verify counts on the target install (current: 9 roots, 18 subfolders, 916 folder entries, 2 Feed items, 4,598 deleted paths, 386 min-fight skips).
 6. Keep old reads/writes working. Do not delete `config.sessions` yet.
 
 ### Phase 1 verification (implemented)
 
 - Added `src-tauri/src/db_normalization.rs` with the `folders`, `folder_entries`, `feed_items`, `deleted_paths`, and `min_fight_skips` tables, plus a startup one-time backfill guarded by `history_meta.db_normalization_v1`.
 - The backfill reads the current `config.json` folders/subfolders, `feed.json`, `deleted_paths.json`, and `min_fight_skipped.json`; it never rewrites or deletes the legacy JSON.
-- Live verification on the current install: 9 roots, 18 subfolders, 916 folder entries, 1 feed item, 4,597 deleted paths, 386 min-fight skips. Every folder's position/path list matches `config.json` exactly; the 3 orphan entries remain present as full snapshots.
+- Live verification on the current install: 9 roots, 18 subfolders, 916 folder entries, 2 Feed items, 4,598 deleted paths, 386 min-fight skips. Every folder's position/path list matches `config.json` exactly; the 3 orphan entries remain present as full snapshots.
 - Restart is idempotent: the second run reports `migrated=false` and does not duplicate rows.
-- `cargo test --lib`: 106 passed, 0 failed, 8 ignored. `npm run check`: 0 errors, 0 warnings.
-- Remaining Phase 2 work: switch folder/Feed reads and writes to SQL, remove the History/Folder filters from Feed reseeding, update rank/delete/move operations, and test the full independence matrix. Legacy JSON stays untouched for rollback.
+- `cargo test --lib`: 111 passed, 0 failed, 8 ignored. `npm run check`: 0 errors, 0 warnings.
+- Feed snapshots round-trip order and full `UploadRecord` data; missing snapshots remain rows with `record: null` instead of being dropped. Folder save/load preserves roots, subfolders, entry order, and snapshots (new tests).
+- Min-fight skip rows persist their duration and limit, and re-marking updates the metadata; the JSON mirror is paths-only. Tested.
+- Shelf saves do not clobber other stores: folder replacement leaves the Feed and unrelated tables intact, and Feed saving leaves folders intact (new test).
+- Phase 2 core is wired: Folders load/save from SQL, Feed snapshots load/save and backfill from History, deleted paths/min-fight skips use SQL with JSON fallback, and Feed reseeding uses snapshots only.
+- Deleting History + its file now leaves the Feed snapshot and Folder entries intact; the Feed entry can be deleted separately. Rank updates still mirror to folder snapshots so folder-only logs can carry ranks; this is the one deliberate cross-store edit, not a delete/move.
+- Remaining: automated UI independence-matrix tests for delete/move, remove the legacy JSON/config mirror (Phase 3), and the History single-row write-path fix. Legacy JSON stays untouched for rollback.
 
 ### Phase 2 — switch the app to the new stores
 
@@ -230,6 +235,50 @@ Do not put caches, EVTC files, or HTML reports in these tables.
    - remove folder entry → only that entry;
    - delete folder → cascade that folder's entries/subfolders only.
 6. Keep `config.json` legacy fields untouched as rollback for one release. Optionally mirror writes during validation, but avoid dual-write divergence if possible; backup-based rollback is simpler.
+
+### Phase 2B — Feed snapshot (approved model)
+
+Decision: the Upload Feed stores its own ordered snapshots. Path-only is no longer the source of truth, and Feed entries must never be filtered by History or Folder membership.
+
+Status: implemented. `feed_items.entry_json` stores each snapshot; startup backfills missing snapshots from History; `get_feed_entries`/`save_feed_entries` read/write snapshots; the frontend reconstructs missing snapshots as explicit “Missing from History” rows and no longer filters by History/Folder. `feed.json` still receives the path list for old-app rollback.
+
+1. Schema
+   - Add `entry_json TEXT NULL` to `feed_items` (existing table, additive migration).
+   - Add a `feed_snapshot_version` meta value for future format changes.
+   - Backfill every existing `feed_items.log_path` from the History rows (using the existing History row mapper) into `entry_json`; leave `entry_json NULL` only when no History row exists, and render that as an explicit missing entry (not a silent drop).
+
+2. Rust
+   - Add `FeedEntryPayload { file_path: String, record: Option<UploadRecord> }` and `FeedEntry { file_path: String, record: Option<UploadRecord> }` in `db_normalization.rs`.
+   - Add `save_feed_entries(app, entries) -> Result<(), String>`: one transaction, delete+insert all rows, ordered by input order, cap to 500, serialize each `record` with `serde_json::to_string`, store `NULL` when absent.
+   - Add `load_feed_entries(app) -> Result<Vec<FeedEntry>, String>`: select `log_path, entry_json, position`, parse `entry_json`, return in order. A parse failure yields `record: None`, not a dropped row.
+   - Keep the old `get_feed`/`save_feed` commands and `feed.json` path list for rollback. The old path-only `save_feed` writes `entry_json NULL`; the new app uses the new commands.
+   - Backfill is idempotent and reports how many snapshots were written and how many path-only/missing rows remain.
+
+3. Frontend
+   - `persistFeed()` maps `uploads` to `{ file_path, record }`, debounces 600 ms, calls `save_feed_entries`, and still writes the `feed.json` path list for old-app rollback.
+   - `reseedFeed()` calls `get_feed_entries` and maps snapshots directly. Remove the History lookup and the deleted-path drop from Feed reconstruction. Keep `deletedPaths` only for watcher suppression; deleting a Feed entry removes its row instead of hiding it.
+   - Add an explicit missing-entry render for `record: None`: show the file path, “Missing from History,” and the available actions. Do not invent a boss/duration.
+   - `groupedFeed`, filtering, copy-links, and feed-only delete must handle snapshots and missing rows. Folder membership is not read.
+
+4. Migration/rollback
+   - Back up `history.db` and `config.json` before the migration.
+   - Run the feed snapshot backfill in one transaction; verify counts before switching.
+   - Keep the old commands and `feed.json` for one release. Verify an old app can still read the path list from `feed.json`.
+   - Remove the path-only fallback only after the snapshot version has been stable.
+
+5. Tests
+   - Snapshot round-trip preserves order, ranks, notes, status, and duration.
+   - Delete from History → Feed snapshot still renders fully.
+   - Delete from Feed → History and Folder entries still exist.
+   - Move to a Folder → Feed snapshot remains and renders fully.
+   - Re-upload → History updates; Feed snapshot updates only on explicit Feed refresh/sync, not silently.
+   - Migration runs twice without duplicates; path-only rows render as missing, not disappear.
+   - Feed order/pagination works without consulting History/Folders.
+
+6. Risks
+   - Feed snapshots duplicate record data; the 500 cap bounds it.
+   - A corrupt `entry_json` must stay visible as missing, not vanish.
+   - Old-app rollback depends on `feed.json` remaining written.
 
 ### Phase 3 — cleanup and verification
 
@@ -291,3 +340,52 @@ Implement Phase 1/2 as a separate, reviewable change on `db-normalization`:
 5. Only then remove legacy config and optimize History writes.
 
 The first measurable win should be a much smaller `config.json` and no full-config rewrites when folders change. The larger correctness win is making History, Feed, and Folders explicitly independent instead of relying on copies and filters.
+
+## 10. Current status (2026-12-15)
+
+Min-fight skips persist duration/limit metadata; the JSON mirror is paths-only. Deletion is store-scoped: Delete Log & File removes History + file only, leaving Feed/Folder entries for separate deletion.
+
+Phase 3A core is implemented: settings-only saves use a new scoped path that does not write SQL folders and strips the embedded `sessions`/`squad_plans` mirrors; folder operations pass an explicit folder scope. `save_config` remains the full legacy writer for rank sync/import/migration. Guard tests prove the settings path leaves SQL folders/JSON mirror untouched and the folder path writes both. Phase 3B/3C are not implemented.
+
+Phase 4A is implemented in `src-tauri/src/history_repo.rs`: one-row upserts, targeted favorite/status/rank/notes updates, and one-transaction batch replacement that skips missing paths. `add_to_history` upserts a single row, and `merge_history_updates` replaces only matched rows without loading the full history; both fall back to the old full write only when the History DB is absent. `set_vl_ranks` skips the History write entirely for folder-only logs and only falls back to the full write on pre-SQL installs. `load_history` orders by timestamp desc so the new single-row upsert does not change UI ordering. Remaining full writes are clear-all, migration/rebuild, recovery/status updates, and the pre-SQL fallback.
+
+All primary History-mutating commands now take `HISTORY_LOCK` for their whole targeted transaction via `config::with_history_db`, so they cannot interleave with a full rebuild. Note writes also work when the History row is absent from SQL: with a DB present they are a clean no-op instead of falling back to the JSON mirror and silently writing a stale copy. A seeded 3-row test verifies that replacing one row leaves the other rows' status, favorite, rank, and notes unchanged.
+
+Rank sync decision: keep `set_vl_ranks` syncing Folder/Subfolder copies. Export/import decision: keep export portable (it loads folders from SQL), but everyday saves omit the mirrors.
+
+Earlier baseline (before 4B/4C): full `cargo test` was 120 passed / 8 ignored; the slow Cerus fixture is filtered from timed runs, and `cargo check` / `npm run check` are clean.
+
+## 11. 4B/4C implemented (2026-12-16)
+
+### 4B — targeted History writes locked in
+
+- `config.rs` has a test-only `FULL_HISTORY_WRITES` counter incremented by `save_history`.
+- `add_to_history` now uses a targeted `add_history_record_conn` helper (`history_repo::upsert_history_record`) when the History DB exists; the old full rewrite remains only as the pre-SQL fallback.
+- Test `targeted_add_does_not_increment_full_history_write_counter` passes: a targeted add leaves the full-write counter unchanged.
+- Remaining full writes are intentional: clear-all, `clear_history_cache`, migration/rebuild, and pre-SQL fallback.
+
+### 4C — portable settings export/import
+
+- New `src-tauri/src/config_export.rs` implements a `portal-protocol-settings` v1 envelope:
+  - `settings` (mirrors `sessions`/`squad_plans` stripped),
+  - `folders` from the SQL Folders store,
+  - `feed` from the SQL Feed store with `record: null` preserved for missing snapshots,
+  - `deleted_paths`,
+  - `min_fight_skips` with duration/limit metadata.
+- `apply_settings_export` creates a timestamped backup first, writes all four SQL stores in one transaction via `replace_all_shelf_conn`, then writes settings with `save_config_scoped(..., false)`. Legacy full-config exports still import through the old `save_config` path.
+- `export_config` / `import_config` now use this module. `import_config` also re-syncs autostart and the watcher from the imported settings.
+- `db_normalization` has transaction helpers (`write_sessions_tx`, `write_feed_entries_tx`, `write_deleted_paths_tx`, `write_min_fight_skips_tx`) plus `replace_all_shelf_conn`; `MinFightSkipRecord` derives `Serialize`/`Deserialize` so skips survive export.
+- Tests: `config_export::tests` (4 passing), `replace_all_shelf_conn_writes_all_stores`, `targeted_add_does_not_increment_full_history_write_counter`.
+
+### Verification
+
+- `cargo test --lib`: 136 passed, 0 failed, 8 ignored (the slow Cerus fixture is ignored in normal runs).
+- `npm run check`: 0 errors, 0 warnings.
+- `npm run build`: production SvelteKit build succeeded.
+- Full suite: 136 passed / 0 failed / 8 ignored with the final logic; the last change was indentation-only cleanup in `import_config`, followed by the targeted 4B/4C tests passing.
+
+### Remaining manual check
+
+Unit tests cover the envelope and the SQL transaction, but not a full Tauri `AppHandle` export → import round-trip. The manual check is: export, delete/rename a folder and a Feed entry (or move one), import the export, then verify Folders, Feed snapshots/missing entries, deleted paths, min-fight skips, and that `config.json` does not contain the full folder/squad arrays. Backup path is printed in the import log and returned in `ImportReport`.
+
+No commit or push has been made. The working tree is on `db-normalization` with the 3A/4A changes plus 4B/4C.

@@ -62,6 +62,10 @@ fn restore_record(app: &AppHandle, record: &UploadRecord) -> Result<(), String> 
 
 /// Remove the given History records and their source log files.
 ///
+/// History and files are the only stores changed. Feed snapshots and Folder
+/// entries are deliberately left untouched so they remain independent of the
+/// History row; callers can delete those separately.
+///
 /// History is updated first. If that write fails, no file is touched. If a
 /// individual file cannot be deleted, that record is restored to History and
 /// reported in `errors`; successfully deleted records stay removed.
@@ -116,13 +120,23 @@ pub async fn delete_history_logs_and_files(
         .collect();
 
     // Remove the History records first. If this fails, leave every file alone.
-    config::with_history_mut(&app, |history| {
-        let before = history.len();
-        history.retain(|r| !target_paths.contains(&config::normalize_path(&r.file_path)));
-        history.len() != before
-    })
-    .map_err(|e| format!("Could not update History, so no files were deleted: {e}"))?;
-    config::invalidate_history_set(&app);
+        // A targeted delete avoids rewriting unrelated rows; the pre-SQL fallback
+        // keeps the old full-history rewrite for installs without a shelf DB.
+        match config::with_history_db(&app, |conn| {
+            let paths: Vec<String> = targets.iter().map(|r| r.file_path.clone()).collect();
+            Ok(crate::history_repo::delete_history_paths(conn, &paths)? > 0)
+        })
+        .map_err(|e| format!("Could not update History, so no files were deleted: {e}"))? {
+            Some(_) => {}
+            None => {
+                config::with_history_mut(&app, |history| {
+                    let before = history.len();
+                    history.retain(|r| !target_paths.contains(&config::normalize_path(&r.file_path)));
+                    history.len() != before
+                })?;
+            }
+        }
+        config::invalidate_history_set(&app);
 
     let mut files = Vec::with_capacity(targets.len());
     let mut errors = Vec::new();

@@ -3,12 +3,14 @@
 // Licensed under MIT License
 
 mod config;
+mod config_export;
 mod db;
 mod db_normalization;
 mod deletion;
 mod squad_planner;
 mod external;
 mod history_filter;
+mod history_repo;
 mod missing_logs;
 mod ei_ids;
 mod ei_runner;
@@ -172,9 +174,11 @@ async fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
     new_config: AppConfig,
+    include_folders: bool,
 ) -> Result<(), String> {
-    // Save new configuration to disk
-    config::save_config(&app, &new_config)?;
+    // Save new configuration to disk. Settings-only callers pass false so the
+    // SQL folder store and the JSON sessions mirror are untouched.
+    config::save_config_scoped(&app, &new_config, include_folders)?;
 
     // Apply concurrency changes live (no restart needed)
     crate::uploader::set_concurrency(new_config.max_concurrent_uploads);
@@ -222,6 +226,21 @@ fn stop_watcher(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn update_log_status(app: AppHandle, file_path: String, status: String) -> Result<(), String> {
+    let mut emitted: Option<crate::uploader::UploadRecord> = None;
+    let changed = config::with_history_db(&app, |conn| {
+        let changed = history_repo::set_history_status(conn, &file_path, &status)?;
+        if changed {
+            emitted = history_repo::get_history_record(conn, &file_path)?;
+        }
+        Ok(changed)
+    })?;
+    if changed.is_some() {
+        if let Some(record) = emitted {
+            app.emit("upload-status", record).map_err(|e| e.to_string())?;
+        }
+        config::invalidate_history_set(&app);
+        return Ok(());
+    }
     config::with_history_mut(&app, |history| {
         if let Some(idx) = history.iter().position(|r| r.file_path == file_path) {
             history[idx].status = status.clone();
@@ -555,6 +574,14 @@ async fn clear_history(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn delete_history_log(app: AppHandle, file_path: String) -> Result<(), String> {
+    let delete_path = file_path.clone();
+    if let Some(_changed) = config::with_history_db(&app, |conn| {
+        let deleted = history_repo::delete_history_paths(conn, &[delete_path])?;
+        Ok(deleted > 0)
+    })? {
+        config::invalidate_history_set(&app);
+        return Ok(());
+    }
     config::with_history_mut(&app, |history| {
         let before = history.len();
         history.retain(|r| r.file_path != file_path);
@@ -575,7 +602,27 @@ async fn save_feed(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_feed_entries(app: AppHandle) -> Result<Vec<crate::db_normalization::FeedEntry>, String> {
+    Ok(config::load_feed_entries(&app))
+}
+
+#[tauri::command]
+async fn save_feed_entries(
+    app: AppHandle,
+    entries: Vec<crate::db_normalization::FeedEntryPayload>,
+) -> Result<(), String> {
+    config::save_feed_entries(&app, &entries)
+}
+
+#[tauri::command]
 async fn delete_history_logs(app: AppHandle, file_paths: Vec<String>) -> Result<(), String> {
+    if let Some(_changed) = config::with_history_db(&app, |conn| {
+        let deleted = history_repo::delete_history_paths(conn, &file_paths)?;
+        Ok(deleted > 0)
+    })? {
+        config::invalidate_history_set(&app);
+        return Ok(());
+    }
     config::with_history_mut(&app, |history| {
         let before = history.len();
         history.retain(|r| !file_paths.contains(&r.file_path));
@@ -604,6 +651,27 @@ async fn add_log_note(app: AppHandle, file_path: String, text: String) -> Result
     }
     let now = chrono::Utc::now().to_rfc3339();
     let id = format!("n{}", now.replace(['-', ':', '.'], ""));
+
+    let note_id = id.clone();
+    let note_text = trimmed.clone();
+    let note_time = now.clone();
+    let updated = config::with_history_db(&app, |conn| {
+        let Some(mut rec) = history_repo::get_history_record(conn, &file_path)? else {
+            return Ok(false);
+        };
+        rec.notes.push(crate::uploader::LogNote {
+            id: note_id,
+            text: note_text,
+            created_at: note_time,
+        });
+        history_repo::set_history_notes(conn, &file_path, &rec.notes)?;
+        Ok(true)
+    })?;
+    if updated.is_some() {
+        config::invalidate_history_set(&app);
+        return Ok(());
+    }
+
     config::with_history_mut(&app, |history| {
         let mut found = false;
         for rec in history.iter_mut() {
@@ -623,6 +691,19 @@ async fn add_log_note(app: AppHandle, file_path: String, text: String) -> Result
 
 #[tauri::command]
 async fn delete_log_note(app: AppHandle, file_path: String, note_id: String) -> Result<(), String> {
+    let updated = config::with_history_db(&app, |conn| {
+        let Some(mut rec) = history_repo::get_history_record(conn, &file_path)? else {
+            return Ok(false);
+        };
+        rec.notes.retain(|n| n.id != note_id);
+        history_repo::set_history_notes(conn, &file_path, &rec.notes)?;
+        Ok(true)
+    })?;
+    if updated.is_some() {
+        config::invalidate_history_set(&app);
+        return Ok(());
+    }
+
     config::with_history_mut(&app, |history| {
         let mut found = false;
         for rec in history.iter_mut() {
@@ -639,6 +720,14 @@ async fn delete_log_note(app: AppHandle, file_path: String, note_id: String) -> 
 /// Toggle the favorite flag on a log record.
 #[tauri::command]
 async fn toggle_favorite(app: AppHandle, file_path: String) -> Result<bool, String> {
+    let toggled = config::with_history_db(&app, |conn| {
+        history_repo::toggle_history_favorite(conn, &file_path).map(|value| value.is_some())
+    })?;
+    if let Some(toggled) = toggled {
+        config::invalidate_history_set(&app);
+        return Ok(toggled);
+    }
+
     let mut new_val = false;
     config::with_history_mut(&app, |history| {
         let mut found = false;
@@ -663,31 +752,15 @@ async fn toggle_favorite(app: AppHandle, file_path: String) -> Result<bool, Stri
 // upload-status event so the UI badge animates in place.
 #[tauri::command]
 async fn retry_wingman_import(app: AppHandle, file_path: String) -> Result<(), String> {
-    // Resolve the permalink + mark in-progress under the history lock, then
-    // perform the (slow) network call OUTSIDE the lock. We shuttle the link out
-    // via a local Cell since closures can't easily return it.
-    let link_cell: std::cell::Cell<Option<String>> = std::cell::Cell::new(None);
-    let resolved = config::with_history_mut(&app, |history| {
-        let idx = match history.iter().position(|r| r.file_path == file_path) {
-            Some(i) => i,
-            None => return false,
-        };
-        let link = match history[idx].url.clone() {
-            Some(u) => u,
-            None => return false,
-        };
-        history[idx].wingman_status = Some("in_progress".to_string());
-        let _ = app.emit("upload-status", history[idx].clone());
-        link_cell.set(Some(link));
-        true
-    });
-    if resolved.is_err() {
-        return Err("history lock poisoned".into());
-    }
-    let permalink = match link_cell.take() {
-        Some(u) => u,
-        None => return Err("Log not found / no dps.report link".into()),
-    };
+    // Resolve the permalink first, then mark in-progress. Checking the link
+        // before the write avoids leaving a stale "in_progress" when the log has no
+        // dps.report permalink. The network call happens OUTSIDE the history lock.
+        let record = load_history_record(&app, &file_path)?
+            .ok_or_else(|| "Log not found / no dps.report link".to_string())?;
+        let permalink = record
+            .url
+            .ok_or_else(|| "Log not found / no dps.report link".to_string())?;
+        mark_wingman_status(&app, &file_path, "in_progress")?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -750,21 +823,9 @@ async fn retry_wingman_import(app: AppHandle, file_path: String) -> Result<(), S
         }
     };
 
-    {
-        let outcome = outcome.clone();
-        let path = file_path.clone();
-        config::with_history_mut(&app, |history| {
-            if let Some(idx) = history.iter().position(|r| r.file_path == path) {
-                history[idx].wingman_status = Some(outcome.clone());
-                let _ = app.emit("upload-status", history[idx].clone());
-                true
-            } else {
-                false
-            }
-        })?;
+    mark_wingman_status(&app, &file_path, &outcome)?;
+        Ok(())
     }
-    Ok(())
-}
 
 // Lightweight re-check of Wingman's DB/queue state for a log that is currently
 // stuck in "in_progress". Does NOT run Elite Insights or re-upload; it only
@@ -776,9 +837,9 @@ async fn verify_wingman_status(app: AppHandle, file_path: String) -> Result<(), 
     if !config.wingman_enabled {
         return Ok(());
     }
-    let history = crate::config::load_history(&app);
-    let rec = history.iter().find(|r| r.file_path == file_path);
-    let permalink = rec.and_then(|r| r.url.clone());
+    let rec = load_history_record(&app, &file_path)?;
+        let Some(rec) = rec else { return Ok(()) };
+        let permalink = rec.url.clone();
     let account = if !config.wingman_account.trim().is_empty() {
         config.wingman_account.clone()
     } else {
@@ -884,25 +945,17 @@ async fn verify_wingman_status(app: AppHandle, file_path: String) -> Result<(), 
     }
 
     if let Some(o) = outcome {
-        let path = file_path.clone();
-        let _ = crate::config::with_history_mut(&app, |history| {
-            if let Some(idx) = history.iter().position(|r| r.file_path == path) {
-                history[idx].wingman_status = Some(o.clone());
-                let _ = app.emit("upload-status", history[idx].clone());
-                true
-            } else {
-                false
-            }
-        });
+            let _ = mark_wingman_status(&app, &file_path, &o);
+        }
+        Ok(())
     }
-    Ok(())
-}
-// local Elite Insights to produce the JSON+HTML bundle and upload that to
-// Wingman via /api/uploadProcessed instead of importing by dps.report link.
-#[tauri::command]
-async fn retry_wingman_raw_upload(app: AppHandle, file_path: String) -> Result<(), String> {
-    wingman_raw_upload(app, file_path).await
-}
+
+    // local Elite Insights to produce the JSON+HTML bundle and upload that to
+    // Wingman via /api/uploadProcessed instead of importing by dps.report link.
+    #[tauri::command]
+    async fn retry_wingman_raw_upload(app: AppHandle, file_path: String) -> Result<(), String> {
+        wingman_raw_upload(app, file_path).await
+    }
 
 pub async fn wingman_raw_upload(app: AppHandle, file_path: String) -> Result<(), String> {
     // WvW logs are excluded from Wingman (no raw upload).
@@ -930,18 +983,7 @@ pub async fn wingman_raw_upload(app: AppHandle, file_path: String) -> Result<(),
     };
 
     // Mark in-progress.
-    {
-        let fp = file_path.clone();
-        let _ = crate::config::with_history_mut(&app, |history| {
-            if let Some(idx) = history.iter().position(|r| r.file_path == fp) {
-                history[idx].wingman_status = Some("in_progress".to_string());
-                let _ = app.emit("upload-status", history[idx].clone());
-                true
-            } else {
-                false
-            }
-        });
-    }
+        let _ = mark_wingman_status(&app, &file_path, "in_progress");
 
     // Run EI to produce JSON+HTML (blocking), with a 5-minute timeout.
     // Acquire a global parse permit so bulk uploads don't spawn unbounded
@@ -1105,18 +1147,56 @@ pub async fn wingman_raw_upload(app: AppHandle, file_path: String) -> Result<(),
     Ok(())
 }
 
-fn set_wingman_status(app: &AppHandle, file_path: &str, status: &str) {
-    let outcome = status.to_string();
-    let path = file_path.to_string();
-    let _ = crate::config::with_history_mut(app, |history| {
-        if let Some(idx) = history.iter().position(|r| r.file_path == path) {
-            history[idx].wingman_status = Some(outcome.clone());
-            let _ = app.emit("upload-status", history[idx].clone());
-            true
-        } else {
-            false
+fn load_history_record(
+    app: &AppHandle,
+    file_path: &str,
+) -> Result<Option<crate::uploader::UploadRecord>, String> {
+    match config::with_history_db_opt(&app, |conn| {
+        history_repo::get_history_record(conn, file_path)
+    })? {
+        Some(record) => Ok(record),
+        None => {
+            // Pre-SQL fallback: read the legacy full history.
+            let history = config::load_history(app);
+            Ok(history.into_iter().find(|r| r.file_path == file_path))
         }
-    });
+    }
+}
+
+fn mark_wingman_status(
+    app: &AppHandle,
+    file_path: &str,
+    status: &str,
+) -> Result<Option<crate::uploader::UploadRecord>, String> {
+    match config::with_history_db_opt(&app, |conn| {
+            history_repo::set_history_wingman_status(conn, file_path, status)
+        })? {
+            None => {
+                // Pre-SQL fallback: one full-history rewrite is the only available path.
+                let mut found = None;
+                config::with_history_mut(app, |history| {
+                    if let Some(rec) = history.iter_mut().find(|r| r.file_path == file_path) {
+                        rec.wingman_status = Some(status.to_string());
+                        let _ = app.emit("upload-status", rec.clone());
+                        found = Some(rec.clone());
+                        true
+                    } else {
+                        false
+                    }
+                })?;
+                Ok(found)
+            }
+            Some(Some(record)) => {
+                        let _ = app.emit("upload-status", &record);
+                        config::invalidate_history_set(app);
+                        Ok(Some(record))
+                    }
+            Some(None) => Ok(None),
+        }
+}
+
+fn set_wingman_status(app: &AppHandle, file_path: &str, status: &str) {
+    let _ = mark_wingman_status(app, file_path, status);
     // Rotating audit log (D1): append terminal outcomes.
     if status == "failed" || status == "imported" || status == "done" {
         let ts = std::time::SystemTime::now()
@@ -1220,17 +1300,38 @@ async fn set_vl_ranks(
         return Err(format!("Rank '{}' is not valid for this encounter", rid));
     }
 
-    // Apply to history.json under the serialized history lock (RMW race guard).
-    let path = file_path.clone();
-    let rank = rid.to_string();
-    config::with_history_mut(&app, |history| {
-        let mut changed = false;
-        for rec in history.iter_mut().filter(|r| r.file_path == path) {
-            rec.vl_rank = merge_vl_rank(rec.vl_rank.clone(), &rank, add);
-            changed = true;
+    // Apply to the history store. When SQLite is present, update only the row(s)
+        // for this path. A folder-only log has no History row, so skip the history
+        // write entirely rather than rewriting it. The full write is only the
+        // pre-SQL fallback.
+        let path = file_path.clone();
+        let history_updated = config::with_history_db(&app, |conn| {
+            let rows = history_repo::get_history_records(conn, &file_path)?;
+            let mut changed = false;
+            for mut rec in rows {
+                let merged = merge_vl_rank(rec.vl_rank.clone(), rid, add);
+                if merged != rec.vl_rank {
+                    rec.vl_rank = merged.clone();
+                    if history_repo::set_history_vl_rank(conn, &rec.file_path, merged)? {
+                        changed = true;
+                    }
+                }
+            }
+            Ok(changed)
+        })?;
+        // `Some` means SQL exists, even when the result is false (folder-only log).
+        if history_updated.is_some() {
+            config::invalidate_history_set(&app);
+        } else {
+            config::with_history_mut(&app, |history| {
+                let mut changed = false;
+                for rec in history.iter_mut().filter(|r| r.file_path == path) {
+                    rec.vl_rank = merge_vl_rank(rec.vl_rank.clone(), rid, add);
+                    changed = true;
+                }
+                changed
+            })?;
         }
-        changed
-    })?;
 
     // Apply to config (Folders + Subfolders store) outside the history lock —
     // config has no concurrent writer, so no race there.
@@ -1264,8 +1365,7 @@ async fn set_vl_ranks(
 // ─── Export / Import config + sessions (Settings → Data & Portability) ──────────
 #[tauri::command]
 async fn export_config(app: AppHandle) -> Result<String, String> {
-    let config = config::load_config(&app);
-    let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    let json = config_export::build_settings_export(&app)?;
     rfd::AsyncFileDialog::new()
         .set_title("Export Portal Protocol settings")
         .add_filter("JSON", &["json"])
@@ -1307,19 +1407,31 @@ async fn import_config(app: AppHandle, state: State<'_, AppState>) -> Result<(),
         None => return Err("Import cancelled".to_string()),
     };
     let content = std::fs::read_to_string(&path).map_err(|e| format!("Read failed: {}", e))?;
-    let imported: config::AppConfig =
-        serde_json::from_str(&content).map_err(|e| format!("Not a valid settings file: {}", e))?;
+    let payload = config_export::parse_settings_export(&content)?;
+    let settings = match &payload {
+        config_export::ImportPayload::V2(export) => export.settings.clone(),
+        config_export::ImportPayload::Legacy(config) => config.clone(),
+    };
     // Persist, re-sync autostart + watcher.
-    config::save_config(&app, &imported)?;
-    let _ = set_autostart(imported.autostart);
+    let report = config_export::apply_settings_export(&app, &payload)?;
+    eprintln!(
+        "Settings import: legacy={} folders={} feed={} deleted={} min_fight={} backup={}",
+        report.legacy,
+        report.folders,
+        report.feed,
+        report.deleted_paths,
+        report.min_fight_skips,
+        report.backup.display()
+    );
+    let _ = set_autostart(settings.autostart);
     match state.watcher.lock() {
         Ok(mut watcher) => {
-            if imported.auto_upload && !imported.logs_directory.is_empty() {
+            if settings.auto_upload && !settings.logs_directory.is_empty() {
                 watcher.start(
-                    &imported.logs_directory,
+                    &settings.logs_directory,
                     state.upload_tx.clone(),
-                    imported.watch_stability_delay_ms,
-                    imported.watch_poll_interval_ms,
+                    settings.watch_stability_delay_ms,
+                    settings.watch_poll_interval_ms,
                 )?;
             } else {
                 watcher.stop();
@@ -1413,26 +1525,38 @@ pub fn run() {
             // Initialize watcher
             let mut watcher = LogWatcher::new();
 
-            // Load config and automatically start watching/autostart setup
-            let config = config::load_config(app.handle());
-            // A1: restore any webhook recovery queue persisted before a mid-outage
-            // restart, so queued posts drain once dps.report is back.
-            crate::uploader::load_webhook_recovery(app.handle());
             // Migrate legacy history.json → SQLite on first launch after update.
             // One-time, fast (single transaction). Emits "history-migration" for UI toast.
             let _ = crate::db::migrate_from_json_if_needed(app.handle());
-                        match crate::db_normalization::migrate_legacy_shelf_if_needed(app.handle()) {
-                                        Ok(report) => println!(
-                                            "Database normalization shelf migration: migrated={}, folders={}, entries={}, feed={}, deleted={}, min_fight={}",
-                                            report.migrated,
-                                            report.folders,
-                                            report.folder_entries,
-                                            report.feed_items,
-                                            report.deleted_paths,
-                                            report.min_fight_skips
-                                        ),
-                                        Err(e) => eprintln!("Database normalization shelf migration failed: {e}"),
-                                    }
+            // The shelf backfill must commit before the first config load: after
+            // this point load_config() reads Folders from SQL.
+            match crate::db_normalization::migrate_legacy_shelf_if_needed(app.handle()) {
+                Ok(report) => println!(
+                    "Database normalization shelf migration: migrated={}, folders={}, entries={}, feed={}, deleted={}, min_fight={}",
+                    report.migrated,
+                    report.folders,
+                    report.folder_entries,
+                    report.feed_items,
+                    report.deleted_paths,
+                    report.min_fight_skips
+                ),
+                Err(e) => eprintln!("Database normalization shelf migration failed: {e}"),
+                            }
+                            // Add feed snapshots to any feed rows still path-only (existing
+                            // installs, or a feed row whose History row disappeared).
+                            match crate::db_normalization::ensure_feed_snapshots(app.handle()) {
+                                Ok((updated, missing)) => println!(
+                                    "Feed snapshot backfill: updated={}, missing={}",
+                                    updated, missing
+                                ),
+                                Err(e) => eprintln!("Feed snapshot backfill failed: {e}"),
+                            }
+                            // Load config and automatically start watching/autostart setup
+                            let config = config::load_config(app.handle());
+            // A1: restore any webhook recovery queue persisted before a mid-outage
+            // restart, so queued posts drain once dps.report is back.
+            crate::uploader::load_webhook_recovery(app.handle());
+
             // Populate the in-memory history file-path set from the persisted store
             // (SQLite now, JSON fallback) so `already_in_history()` stays O(1).
             crate::config::load_history_into_set(app.handle());
@@ -1563,8 +1687,10 @@ pub fn run() {
             delete_history_log,
                         deletion::delete_history_logs_and_files,
                         get_feed,
-            save_feed,
-            delete_history_logs,
+                                    save_feed,
+                                    get_feed_entries,
+                                    save_feed_entries,
+                                    delete_history_logs,
             mark_log_deleted,
             open_in_explorer,
             open_settings_folder,

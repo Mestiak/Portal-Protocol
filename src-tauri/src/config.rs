@@ -6,11 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 use tauri::Manager;
 
 use crate::history_filter::{row_to_upload_record, HISTORY_COLUMNS};
+use crate::history_repo;
 
 /// Process-wide guard for history.json read-modify-write sequences.
 ///
@@ -27,6 +30,49 @@ static HISTORY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::Once
 
 fn history_lock() -> &'static std::sync::Mutex<()> {
     HISTORY_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Open the History DB when it exists, or `None` on pre-migration installs.
+fn open_history_db_if_present(app: &AppHandle) -> Result<Option<rusqlite::Connection>, String> {
+    if !crate::db::db_exists(app) {
+        return Ok(None);
+    }
+    Ok(Some(crate::db::open_db(app)?))
+}
+
+/// Run a single-row/batch History write under `HISTORY_LOCK`.
+///
+/// Returns `Ok(None)` when there is no History DB so the caller can use the
+/// legacy full-history fallback. Returns `Ok(Some(changed))` after committing
+/// the targeted write. The lock is held for the whole transaction so a
+/// concurrent `with_history_mut` cannot interleave a full rebuild.
+pub(crate) fn with_history_db<F>(app: &AppHandle, f: F) -> Result<Option<bool>, String>
+where
+    F: FnOnce(&mut rusqlite::Connection) -> Result<bool, rusqlite::Error>,
+{
+    let value: Option<bool> = with_history_db_opt(app, f)?;
+    Ok(value)
+}
+
+/// Like [`with_history_db`], but returns the closure's own value so callers can
+/// read a row or compute more than a boolean. `Ok(None)` still means "no History
+/// DB"; `Ok(Some(value))` means the DB exists, including `Some(None)` for a
+/// lookup that found no row.
+pub(crate) fn with_history_db_opt<T, F>(
+    app: &AppHandle,
+    f: F,
+) -> Result<Option<T>, String>
+where
+    F: FnOnce(&mut rusqlite::Connection) -> Result<T, rusqlite::Error>,
+{
+    let _guard = history_lock()
+        .lock()
+        .map_err(|_| "history lock poisoned".to_string())?;
+    let Some(mut conn) = open_history_db_if_present(app)? else {
+        return Ok(None);
+    };
+    let value = f(&mut conn).map_err(|e| e.to_string())?;
+    Ok(Some(value))
 }
 
 /// Run `f` on a freshly-loaded history, then persist the (mutated) result — all
@@ -486,66 +532,81 @@ pub fn get_config_dir(app: &AppHandle) -> PathBuf {
 /// Load AppConfig from disk. Returns defaults if the file is missing or corrupt — never overwrites disk on parse failure.
 pub fn load_config(app: &AppHandle) -> AppConfig {
     let path = get_config_path(app);
-    if path.exists() {
-        if let Ok(content) = fs::read_to_string(path) {
-            if let Ok(mut config) = serde_json::from_str::<AppConfig>(&content) {
-                // Migrate legacy single webhook → list (Phase 0, idempotent).
-                if config.discord_webhooks.is_empty() && !config.discord_webhook.trim().is_empty() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    config.discord_webhooks.push(DiscordWebhook {
-                        id: format!("wh_{}", ts),
-                        label: String::new(),
-                        url: config.discord_webhook.trim().to_string(),
-                        enabled: true,
-                        filters: crate::config::WebhookFilters::default(),
-                        mention_roles: Vec::new(),
-                        mention: None,
-                        thread_id: None,
+    let parsed = if path.exists() {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<AppConfig>(&content).ok())
+    } else {
+        None
+    };
+    let mut config = parsed.unwrap_or_default();
+
+    // Once the shelf backfill has committed, SQL is authoritative for Folders.
+    // Keep every other setting from config.json and replace only the folder mirror.
+    if let Ok(Some(db_sessions)) = crate::db_normalization::load_sessions_db(app) {
+        config.sessions = db_sessions;
+    }
+
+    // Migrate legacy single webhook → list (Phase 0, idempotent).
+    if config.discord_webhooks.is_empty() && !config.discord_webhook.trim().is_empty() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        config.discord_webhooks.push(DiscordWebhook {
+            id: format!("wh_{}", ts),
+            label: String::new(),
+            url: config.discord_webhook.trim().to_string(),
+            enabled: true,
+            filters: crate::config::WebhookFilters::default(),
+            mention_roles: Vec::new(),
+            mention: None,
+            thread_id: None,
+        });
+        // Persist the migrated form so future loads don't re-seed.
+        let _ = save_config(app, &config);
+    }
+    // Migrate legacy single `mention` → structured `mention_roles` (Tier D).
+    // Idempotent: only fires when a webhook has the old string but no roles yet.
+    let mut migrated = false;
+    for wh in config.discord_webhooks.iter_mut() {
+        if wh.mention_roles.is_empty() {
+            if let Some(m) = wh.mention.as_ref() {
+                let m = m.trim().to_string();
+                if !m.is_empty() {
+                    wh.mention_roles.push(WebhookRole {
+                        label: "Mention".to_string(),
+                        token: m,
                     });
-                    // Persist the migrated form so future loads don't re-seed.
-                    let _ = save_config(app, &config);
+                    migrated = true;
                 }
-                // Migrate legacy single `mention` → structured `mention_roles` (Tier D).
-                // Idempotent: only fires when a webhook has the old string but no roles yet.
-                let mut migrated = false;
-                for wh in config.discord_webhooks.iter_mut() {
-                    if wh.mention_roles.is_empty() {
-                        if let Some(m) = wh.mention.as_ref() {
-                            let m = m.trim().to_string();
-                            if !m.is_empty() {
-                                wh.mention_roles.push(WebhookRole {
-                                    label: "Mention".to_string(),
-                                    token: m,
-                                });
-                                migrated = true;
-                            }
-                        }
-                    }
-                    // Always clear the legacy field once roles drive the payload.
-                    if wh.mention.is_some() {
-                        wh.mention = None;
-                        migrated = true;
-                    }
-                }
-                if migrated {
-                    let _ = save_config(app, &config);
-                }
-                return config;
             }
         }
+        // Always clear the legacy field once roles drive the payload.
+        if wh.mention.is_some() {
+            wh.mention = None;
+            migrated = true;
+        }
     }
-    // If not exists or error, return default config WITHOUT overwriting disk.
-    // Writing back a default config would silently wipe user settings on a
-    // deserialization failure (missing/renamed field, schema drift, etc.).
-    AppConfig::default()
+    if migrated {
+        let _ = save_config(app, &config);
+    }
+    config
 }
 
-/// Persist AppConfig to config.json atomically (write to .tmp, then rename).
-pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
-    let path = get_config_path(app);
+fn persist_config_at(
+    path: &Path,
+    db_conn: Option<&mut rusqlite::Connection>,
+    config: &AppConfig,
+    include_folders: bool,
+    migrated: bool,
+) -> Result<(), String> {
+    if include_folders && migrated {
+        let conn = db_conn.ok_or_else(|| "missing folder database connection".to_string())?;
+        // SQL is authoritative and is written first. If the SQL write fails,
+        // do not write the JSON mirror.
+        crate::db_normalization::save_sessions_conn(conn, &config.sessions)?;
+    }
     // Merge with the existing on-disk config instead of blind-overwriting it.
     // The frontend builds `AppConfig` from individual `$state` vars and may omit
     // fields (e.g. `hide_on_startup`) or fire a persist before `loadConfig` has
@@ -554,8 +615,8 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     // JSON-level deep merge keeps every key the caller didn't send, so a partial
     // write can never destroy stored config. Incoming values always win.
     let incoming = serde_json::to_value(config).map_err(|e| e.to_string())?;
-    let merged = if path.exists() {
-        if let Ok(existing_text) = fs::read_to_string(&path) {
+    let mut merged = if path.exists() {
+        if let Ok(existing_text) = fs::read_to_string(path) {
             if let Ok(mut existing) = serde_json::from_str::<serde_json::Value>(&existing_text) {
                 if existing.is_object() {
                     existing
@@ -575,8 +636,48 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     } else {
         incoming
     };
+    if !include_folders && migrated {
+        // Settings saves are not folder writes. Remove the embedded mirrors so
+        // a settings autosave cannot resurrect stale folder/squad data.
+        strip_legacy_config_mirrors(&mut merged);
+    }
     let json = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-    write_atomic(&path, json.as_bytes())
+    write_atomic(path, json.as_bytes())
+}
+
+/// Persist AppConfig to config.json atomically (write to .tmp, then rename).
+///
+/// `include_folders = true` keeps the old full-config behavior: write the SQL
+/// folder mirror and the JSON `sessions` mirror. `false` is the settings-only
+/// path: it writes settings but must not overwrite SQL folders or embed the
+/// full folder/squad-plan arrays in config.json.
+pub fn save_config_scoped(
+    app: &AppHandle,
+    config: &AppConfig,
+    include_folders: bool,
+) -> Result<(), String> {
+    let migrated = crate::db_normalization::shelf_is_migrated(app)?;
+    let path = get_config_path(app);
+    if include_folders && migrated {
+        let mut conn = crate::db::open_db(app)?;
+        persist_config_at(&path, Some(&mut conn), config, true, migrated)
+    } else {
+        persist_config_at(&path, None, config, false, migrated)
+    }
+}
+
+/// Remove the legacy embedded folder/squad mirrors from a config JSON value.
+fn strip_legacy_config_mirrors(value: &mut serde_json::Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("sessions");
+        obj.remove("squad_plans");
+    }
+}
+
+/// Full-config compatibility writer used by legacy callers (rank sync, import,
+/// migration). Writes SQL folders and the JSON mirrors.
+pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    save_config_scoped(app, config, true)
 }
 
 /// Returns the full path to history.json.
@@ -597,7 +698,9 @@ pub fn load_history(app: &AppHandle) -> Vec<crate::uploader::UploadRecord> {
     // Prefer the SQLite store once migration has happened.
     if crate::db::db_exists(app) {
         if let Ok(conn) = crate::db::open_db(app) {
-            if let Ok(mut stmt) = conn.prepare(&format!("SELECT {HISTORY_COLUMNS} FROM history")) {
+            if let Ok(mut stmt) = conn.prepare(&format!(
+                "SELECT {HISTORY_COLUMNS} FROM history ORDER BY timestamp DESC, file_path DESC"
+            )) {
                 if let Ok(rows) = stmt.query_map([], row_to_upload_record) {
                     return rows.filter_map(|row| row.ok()).collect();
                 }
@@ -622,6 +725,8 @@ pub fn save_history(
     app: &AppHandle,
     history: &[crate::uploader::UploadRecord],
 ) -> Result<(), String> {
+    #[cfg(test)]
+    FULL_HISTORY_WRITES.fetch_add(1, Ordering::Relaxed);
     if crate::db::db_exists(app) {
         let conn = crate::db::open_db(app)?;
         let mut conn = conn;
@@ -641,6 +746,29 @@ pub fn save_history(
     write_atomic(&path, json.as_bytes())?;
     crate::config::invalidate_history_set(app);
     Ok(())
+}
+
+#[cfg(test)]
+static FULL_HISTORY_WRITES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn test_full_history_write_count() -> u64 {
+    FULL_HISTORY_WRITES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub fn test_reset_full_history_writes() {
+    FULL_HISTORY_WRITES.store(0, Ordering::Relaxed);
+}
+
+/// Targeted append used by `add_to_history` when the History DB exists. Kept
+/// separate so tests can prove a normal add never reaches the full rewrite.
+fn add_history_record_conn(
+    conn: &mut rusqlite::Connection,
+    record: &crate::uploader::UploadRecord,
+) -> Result<bool, rusqlite::Error> {
+    history_repo::upsert_history_record(conn, record)?;
+    Ok(true)
 }
 
 /// Normalize a log file path: forward slashes, trim, lowercase — for dedup comparisons.
@@ -740,6 +868,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn targeted_add_does_not_increment_full_history_write_counter() {
+        use rusqlite::Connection;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        let record = crate::uploader::UploadRecord {
+            file_path: "C:/Logs/A.zevtc".to_string(),
+            file_name: "A.zevtc".to_string(),
+            status: "Completed".to_string(),
+            ..Default::default()
+        };
+
+        test_reset_full_history_writes();
+        let before = test_full_history_write_count();
+        add_history_record_conn(&mut conn, &record).unwrap();
+        assert_eq!(test_full_history_write_count(), before);
+    }
+
+    #[test]
     fn path_set_normalizes_and_dedups() {
         let set = paths_from_records(vec![
             crate::uploader::UploadRecord {
@@ -795,6 +942,125 @@ mod tests {
             .unwrap();
 
         assert!(paths_from_db(&conn).is_none());
+    }
+
+    #[test]
+    fn settings_save_strips_legacy_mirrors_but_keeps_other_settings() {
+        let mut value = serde_json::json!({
+            "sessions": [{"id": "root", "logs": []}],
+            "squad_plans": [{"id": "plan"}],
+            "auto_upload": false,
+            "accent": "#123456"
+        });
+
+        strip_legacy_config_mirrors(&mut value);
+
+        assert!(value.get("sessions").is_none());
+        assert!(value.get("squad_plans").is_none());
+        assert_eq!(value["auto_upload"], false);
+        assert_eq!(value["accent"], "#123456");
+    }
+
+    fn test_session(name: &str) -> crate::config::SavedSession {
+        crate::config::SavedSession {
+            id: name.to_string(),
+            name: name.to_string(),
+            color: "#ffffff".to_string(),
+            logs: vec![crate::uploader::UploadRecord {
+                file_name: format!("{name}.zevtc"),
+                file_path: format!("D:\\Logs\\{name}.zevtc"),
+                status: "Completed".to_string(),
+                ..Default::default()
+            }],
+            subfolders: None,
+        }
+    }
+
+    fn scope_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gw2-dbnorm-scope-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn settings_save_leaves_sql_folders_and_json_mirror_untouched() {
+        let dir = scope_dir("settings");
+        let config_path = dir.join("config.json");
+        let db_path = dir.join("history.db");
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::db_normalization::ensure_shelf_tables(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO history_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params!["db_normalization_v1", "1"],
+        )
+        .unwrap();
+
+        let authoritative = test_session("Authoritative");
+        crate::db_normalization::save_sessions_conn(&mut conn, &[authoritative]).unwrap();
+        let before = serde_json::to_value(
+            crate::db_normalization::load_sessions_conn(&conn).unwrap(),
+        )
+        .unwrap();
+
+        // A stale in-memory folder list must not reach SQL or the JSON mirror.
+        let stale = test_session("Stale");
+        let mut settings = crate::config::AppConfig::default();
+        settings.sessions = vec![stale];
+        persist_config_at(&config_path, Some(&mut conn), &settings, false, true).unwrap();
+
+        let after = serde_json::to_value(
+            crate::db_normalization::load_sessions_conn(&conn).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(before, after);
+
+        let json = fs::read_to_string(&config_path).unwrap();
+        assert!(!json.contains("\"sessions\""));
+        assert!(!json.contains("\"squad_plans\""));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folder_save_writes_sql_and_the_json_mirror() {
+        let dir = scope_dir("folder");
+        let config_path = dir.join("config.json");
+        let db_path = dir.join("history.db");
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::db_normalization::ensure_shelf_tables(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO history_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params!["db_normalization_v1", "1"],
+        )
+        .unwrap();
+
+        let folder = test_session("FolderSave");
+        let mut settings = crate::config::AppConfig::default();
+        settings.sessions = vec![folder];
+        persist_config_at(&config_path, Some(&mut conn), &settings, true, true).unwrap();
+
+        let loaded = crate::db_normalization::load_sessions_conn(&conn).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "FolderSave");
+
+        let json = fs::read_to_string(&config_path).unwrap();
+        assert!(json.contains("\"sessions\""));
+        assert!(json.contains("FolderSave"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
 
@@ -862,30 +1128,45 @@ pub fn merge_history_updates(
     if updates.is_empty() {
         return Ok(());
     }
-    with_history_mut(app, |history| {
-        let mut changed = false;
-        for rec in history.iter_mut() {
-            if let Some(u) = updates.get(&rec.file_path) {
-                *rec = u.clone();
-                changed = true;
+    if let Some(replaced) = with_history_db(app, |conn| {
+            let replaced = history_repo::replace_history_rows_tx(conn, updates)?;
+            Ok(replaced > 0)
+        })? {
+            if replaced {
+                crate::config::invalidate_history_set(app);
             }
+            return Ok(());
         }
-        changed
-    })
-}
+        with_history_mut(app, |history| {
+            let mut changed = false;
+            for rec in history.iter_mut() {
+                if let Some(u) = updates.get(&rec.file_path) {
+                    *rec = u.clone();
+                    changed = true;
+                }
+            }
+            changed
+        })
+    }
 
 /// Append a single UploadRecord to history.json. Adds to the front; dedupes by file_path.
 pub fn add_to_history(
     app: &AppHandle,
     record: crate::uploader::UploadRecord,
 ) -> Result<(), String> {
-    with_history_mut(app, |history| {
-        // Remove if duplicate path already exists to avoid duplicate entries
-        history.retain(|r| r.file_path != record.file_path);
-        history.insert(0, record.clone()); // prepend so newest logs appear first
-        true
-    })
-}
+    if let Some(_) = with_history_db(app, |conn| {
+            add_history_record_conn(conn, &record)
+        })? {
+            crate::config::invalidate_history_set(app);
+            return Ok(());
+        }
+        with_history_mut(app, |history| {
+            // Remove if duplicate path already exists to avoid duplicate entries
+            history.retain(|r| r.file_path != record.file_path);
+            history.insert(0, record.clone()); // prepend so newest logs appear first
+            true
+        })
+    }
 
 /// Persisted ordering of the Uploads Feed: only the ordered `file_path`s,
 /// resolved against history.json on launch. Keeps the Feed faithful across
@@ -938,5 +1219,58 @@ pub fn save_feed(app: &AppHandle, paths: &[String]) -> Result<(), String> {
     }
     let path = get_feed_path(app);
     let json = serde_json::to_string(paths).map_err(|e| e.to_string())?;
+    write_atomic(&path, json.as_bytes())
+}
+
+/// Load Feed rows with snapshots. Falls back to path-only JSON only when the
+/// shelf migration has not run yet; after that, missing snapshots are explicit
+/// entries rather than a reason to read stale JSON.
+pub fn load_feed_entries(app: &AppHandle) -> Vec<crate::db_normalization::FeedEntry> {
+    match crate::db_normalization::load_feed_entries_db(app) {
+        Ok(Some(entries)) => return entries,
+        Ok(None) => {}
+        Err(e) => eprintln!("Failed to read feed snapshots from SQLite, using JSON: {e}"),
+    }
+    // Pre-migration (or SQL read failure): resolve the persisted path list
+    // against History so the Feed still renders real records instead of showing
+    // every entry as missing.
+    let history = load_history(app);
+    load_feed(app)
+        .into_iter()
+        .map(|file_path| {
+            let normalized = crate::config::normalize_path(&file_path);
+            let record = history
+                .iter()
+                .find(|r| crate::config::normalize_path(&r.file_path) == normalized)
+                .cloned();
+            crate::db_normalization::FeedEntry {
+                file_path: normalized,
+                record,
+            }
+        })
+        .collect()
+}
+
+/// Persist Feed snapshots and keep the legacy feed.json path list for rollback.
+pub fn save_feed_entries(
+    app: &AppHandle,
+    entries: &[crate::db_normalization::FeedEntryPayload],
+) -> Result<(), String> {
+    match crate::db_normalization::save_feed_entries_db(app, entries) {
+        Ok(Some(())) => {}
+        Ok(None) => {
+            return save_feed(
+                app,
+                &entries
+                    .iter()
+                    .map(|e| e.file_path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        }
+        Err(e) => return Err(e),
+    }
+    let paths: Vec<String> = entries.iter().map(|e| e.file_path.clone()).collect();
+    let path = get_feed_path(app);
+    let json = serde_json::to_string(&paths).map_err(|e| e.to_string())?;
     write_atomic(&path, json.as_bytes())
 }
