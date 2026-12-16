@@ -477,42 +477,98 @@ fn min_fight_skipped_path(app: &AppHandle) -> std::path::PathBuf {
 }
 
 fn load_min_fight_skipped(app: &AppHandle) -> Vec<String> {
+    load_min_fight_skip_records(app)
+        .into_iter()
+        .map(|record| record.path)
+        .collect()
+}
+
+fn json_min_fight_skip_records(app: &AppHandle) -> Vec<crate::db_normalization::MinFightSkipRecord> {
     let path = min_fight_skipped_path(app);
     fs::read_to_string(path)
         .ok()
         .and_then(|content| serde_json::from_str::<MinFightSkippedStore>(&content).ok())
-        .map(|store| store.paths)
+        .map(|store| {
+            store
+                .paths
+                .into_iter()
+                .map(|path| crate::db_normalization::MinFightSkipRecord {
+                    path,
+                    duration_sec: None,
+                    limit_sec: None,
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn save_min_fight_skipped(app: &AppHandle, paths: &[String]) -> Result<(), String> {
-    let path = min_fight_skipped_path(app);
-    let store = MinFightSkippedStore {
-        paths: paths.to_vec(),
-    };
+fn load_min_fight_skip_records(app: &AppHandle) -> Vec<crate::db_normalization::MinFightSkipRecord> {
+    match crate::db_normalization::load_min_fight_skip_records_db(app) {
+        Ok(Some(records)) => return records,
+        Ok(None) => {}
+        Err(e) => eprintln!("Failed to read min-fight skips from SQLite, using JSON: {e}"),
+    }
+    json_min_fight_skip_records(app)
+}
+
+fn save_min_fight_skipped(
+    app: &AppHandle,
+    records: &[crate::db_normalization::MinFightSkipRecord],
+) -> Result<(), String> {
+    match crate::db_normalization::save_min_fight_skips_db(app, records) {
+        Ok(Some(())) => {
+            // Keep the legacy JSON mirror current so a future SQLite failure still
+            // has the paths available. Metadata is the SQL source of truth.
+            let paths: Vec<String> = records.iter().map(|r| r.path.clone()).collect();
+            let store = MinFightSkippedStore { paths };
+            let json = serde_json::to_string(&store).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::write(min_fight_skipped_path(app), json) {
+                eprintln!("Failed to write min-fight skips JSON mirror: {e}");
+            }
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(e) => return Err(e),
+    }
+    let paths: Vec<String> = records.iter().map(|r| r.path.clone()).collect();
+    let store = MinFightSkippedStore { paths };
     let json = serde_json::to_string(&store).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    fs::write(min_fight_skipped_path(app), json).map_err(|e| e.to_string())
 }
 
 /// Remember a log that was skipped for being under the min-fight threshold, so
 /// it does not reappear in the missing-log list on the next scan/refresh.
-pub fn mark_min_fight_skipped(app: &AppHandle, path: &str) -> Result<(), String> {
+pub fn mark_min_fight_skipped(
+    app: &AppHandle,
+    path: &str,
+    duration_sec: Option<f64>,
+    limit_sec: Option<f64>,
+) -> Result<(), String> {
     let normalized = crate::config::normalize_path(path);
-    let mut paths = load_min_fight_skipped(app);
-    if !paths.iter().any(|p| crate::config::normalize_path(p) == normalized) {
-        paths.push(normalized);
-        save_min_fight_skipped(app, &paths)?;
+    let mut records = load_min_fight_skip_records(app);
+    if let Some(record) = records
+        .iter_mut()
+        .find(|r| crate::config::normalize_path(&r.path) == normalized)
+    {
+        record.duration_sec = duration_sec;
+        record.limit_sec = limit_sec;
+    } else {
+        records.push(crate::db_normalization::MinFightSkipRecord {
+            path: normalized,
+            duration_sec,
+            limit_sec,
+        });
     }
-    Ok(())
+    save_min_fight_skipped(app, &records)
 }
 
 /// Forget a min-fight skip so a manual upload / manual retry can process it.
 pub fn clear_min_fight_skipped(app: &AppHandle, path: &str) -> Result<(), String> {
     let normalized = crate::config::normalize_path(path);
-    let paths = load_min_fight_skipped(app);
-    let filtered: Vec<String> = paths
+    let records = load_min_fight_skip_records(app);
+    let filtered: Vec<crate::db_normalization::MinFightSkipRecord> = records
         .into_iter()
-        .filter(|p| crate::config::normalize_path(p) != normalized)
+        .filter(|r| crate::config::normalize_path(&r.path) != normalized)
         .collect();
     save_min_fight_skipped(app, &filtered)
 }

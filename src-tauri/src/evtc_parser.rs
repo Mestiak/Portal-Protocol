@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Mestiak
 // Licensed under MIT License
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+#[cfg(test)]
+use std::io::{Seek, SeekFrom};
 
 use serde::{Deserialize, Serialize};
 /// dps.report `getJson` payload (used by `dragon_phase_state`).
@@ -1958,7 +1960,8 @@ fn parse_duration_slice(data: &[u8]) -> Option<f64> {
         if sc == 1 {
             log_start = Some(log_start.map_or(t, |s| s.min(t)));
         } else if sc == 2 {
-            log_end = Some(log_end.map_or(t, |e| e.max(e)));
+            // Track the latest combat-end marker; multi-phase logs have several.
+            log_end = Some(log_end.map_or(t, |e| e.max(t)));
         }
     }
 
@@ -1975,9 +1978,10 @@ fn parse_duration_slice(data: &[u8]) -> Option<f64> {
     None
 }
 
-/// Cheap duration check for the upload preflight: reads the EVTC header and
-/// only the first/last events, instead of loading/parsing the whole log. Falls
-/// back to the full slice parse if the first/last events aren't the log markers.
+/// Test-only cheap duration check: reads the EVTC header and only the
+/// first/last events instead of loading/parsing the whole log. Used by the
+/// duration regression tests; normal uploads use the full parse.
+#[cfg(test)]
 pub fn parse_duration_file(path: &std::path::Path) -> Option<f64> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -3334,10 +3338,9 @@ mod harvest_dragon_tests {
     }
 
     /// Regression: NM HT kill where dps.report omits `failed` for the last
-    /// dragon (Soo-Won). Previously, success=true + cleared=false on the last
-    /// dragon was treated as a "wipe point" and left Soo-Won uncleared.
-    /// On success=true, only explicitly failed=true dragons should stay
-    /// uncleared — null/omitted `failed` on a kill means "cleared".
+    /// dragon (Soo-Won). On success=true, only explicitly failed=true
+    /// dragons stay uncleared; null/omitted `failed` on a kill means
+    /// "cleared".
     #[test]
     fn nm_kill_last_dragon_failed_omitted_is_cleared() {
         let json = json!( {
@@ -3916,5 +3919,50 @@ mod cm_detection_tests {
             let data = build_evtc_with_boss_and_35_events(id, &[0, 1]);
             assert_eq!(parse_is_cm(&data), None, "boss id {id}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod duration_multiframe_regression {
+    use super::*;
+
+    fn build_evtc_with_events(events: &[(u64, u8)]) -> Vec<u8> {
+        let mut data = b"EVTC".to_vec();
+        data.extend_from_slice(&[0u8; 8]); // build date
+        data.push(1); // revision 1
+        data.extend_from_slice(&[0u8, 0u8]); // boss id
+        data.push(0); // padding
+        data.extend_from_slice(&1u32.to_le_bytes()); // one agent
+
+        let mut agent = vec![0u8; 96];
+        agent[0..8].copy_from_slice(&2000u64.to_le_bytes());
+        agent[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let name = b"TestChar\0Account.1234\0:1\0";
+        agent[28..28 + name.len()].copy_from_slice(name);
+        data.extend_from_slice(&agent);
+        data.extend_from_slice(&0u32.to_le_bytes()); // zero skills
+
+        for (t, state_change) in events {
+            let mut ev = vec![0u8; 64];
+            ev[0..8].copy_from_slice(&t.to_le_bytes());
+            ev[56] = *state_change;
+            data.extend_from_slice(&ev);
+        }
+        data
+    }
+
+    #[test]
+    fn parse_duration_uses_latest_log_end_for_multiframe() {
+        // A mid-fight CombatEnd (sc=2) must not become the reported log end.
+        // The old e.max(e) kept the first end and reported ~10s for a 91s log.
+        let data = build_evtc_with_events(&[
+            (0, 1),       // log start
+            (10_000, 2),  // interphase end
+            (20_000, 1),  // second phase start
+            (91_000, 2),  // final log end
+        ]);
+        assert_eq!(parse_duration_slice(&data), Some(91.0));
+        assert_eq!(parse_duration(&data), Some(91.0));
     }
 }
