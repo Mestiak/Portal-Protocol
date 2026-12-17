@@ -122,7 +122,8 @@
       hp_left: Record<string, number>;
     }
     is_favorite?: boolean; // true = log is in favorites | null;
-    cerus_empowered_stacks?: number;
+        missing_from_history?: boolean; // true = Feed snapshot had no History row
+        cerus_empowered_stacks?: number;
     /// Conjured Amalgamated arm breakdown (Normal + CM). Present only for CA
     /// logs; undefined otherwise. `body_hp_left` is the boss body HP; the arm
     /// fields are each arm's remaining HP. An arm at <=1% is "Killed" (this
@@ -181,6 +182,10 @@
         /// Backend diagnostics for failed uploads (HTTP status, cause category, etc.).
         diagnostics?: any;
       }
+  interface FeedEntry {
+    filePath: string;
+    record: UploadRecord | null;
+  }
   interface DragonHp {
     key: string;        // stable id, e.g. "jormag"
     name: string;       // display name, e.g. "Jormag"
@@ -393,7 +398,7 @@
   // Mirrors the Rust-side queue snapshot: every pending (queued + active) log,
   // not just the active uploads. Driven by the `queue-status` event so it stays
   // live without polling. `uploadPaused` reflects the Rust pause gate.
-  type QueueEntry = { file_path: string; file_name: string; state: "queued" | "active" | "done" | "skipped" };
+  type QueueEntry = { file_path: string; file_name: string; state: "queued" | "active" | "done" | "skipped"; reason?: string };
   let uploadQueue = $state<QueueEntry[]>([]);
   let pendingQueuedPaths = new Set<string>();
   let pendingSkipped = 0;
@@ -1192,8 +1197,43 @@
   type PatchNoteCategory = { category: string; items: PatchNoteItem[] };
   type PatchNoteVersion = { version: string; date: string; image?: string; notes: PatchNoteCategory[] };
   const PATCH_NOTES_DATA: PatchNoteVersion[] = [
-      {
-              version: "0.9.0",
+        {
+                version: "0.9.1",
+                date: "December 2026",
+                notes: [
+                  {
+                    category: "🗄️ Data organization and Feed independence",
+                    items: [
+                      { title: "One-time data setup", desc: "After installing 0.9.1, open the app once and let it finish. It may take a little longer than usual on this first open while it copies your existing folders, Upload Feed order, deleted-path list, and min-fight skips into the new storage. This happens once; later launches are normal. Your existing logs, folders, and feed should be unchanged, and the old JSON files are left in place as a rollback copy." },
+                      { title: "Feed cards are independent", desc: "The Upload Feed now keeps its own snapshot of each card, so it can still show a log after its History row is removed. If a Feed entry has no matching record, it shows an explicit Missing from History row instead of disappearing. Feed entries are no longer filtered out just because a log is in a Folder or missing from History." },
+                      { title: "Clearer delete actions", desc: "Remove from Feed affects only the Feed. Delete from History removes the History row and leaves the file, Feed, and Folders alone. Delete log and file removes the History row and the .evtc/.zevtc file but leaves Feed/Folder entries. Remove from Feed stops the watcher from re-adding the log." }
+                    ]
+                  },
+                  {
+                    category: "📤 Portable export/import and performance",
+                    items: [
+                      { title: "Export/import includes more data", desc: "Export now includes Folders/Subfolders, the Upload Feed (including missing entries), deleted-path suppression, and min-fight skip reasons with durations/limits, not just settings. Import replaces those stores with the exported snapshot and creates a backup first. It is a restore of that export, not a merge with current data." },
+                      { title: "Snappier History and settings saves", desc: "Favorite toggles, notes, status changes, ranks, and single-log updates now write only the affected row(s) instead of rewriting the whole History table. Settings saves no longer rewrite the folder list or embed large folder arrays. VL rank sync still updates History and any Folder copies, so folder-only logs can still carry ranks." }
+                    ]
+                  },
+                  {
+                    category: "🐞 Fixes",
+                    items: [
+                      { title: "Multi-phase duration", desc: "Long logs with multiple phases now use the final combat-end time instead of an earlier phase end, so they are no longer reported as short logs." },
+                      { title: "Min-fight checks", desc: "Min-fight checks use the full log parse, so valid logs are less likely to be skipped as too short. Short logs are recorded with the measured duration and limit." },
+                      { title: "Feed and queue polish", desc: "The Feed shows a clear Missing from History panel when needed, filter changes apply reliably, and the upload queue shows the actual skip reason such as Min fight: 7.0s (limit 10s)." }
+                    ]
+                  },
+                  {
+                    category: "💬 Feedback & Requests",
+                    items: [
+                      { title: "Get in Touch", desc: "Something look wrong, or is there a mechanic you'd like added? DM me on Discord — Mestiak. Bug reports and requests are both welcome." }
+                    ]
+                  }
+                ]
+              },
+        {
+                version: "0.9.0",
               date: "December 2026",
               notes: [
                 {
@@ -2302,9 +2342,9 @@
         }));
         return { ...s, logs, subfolders };
       });
-      // Folder/Subfolder logs live in config.json (not history.json, which
-      // set_vl_ranks persists). Persist the patched sessions so the rank survives
-      // a restart. Feed/History ranks are covered by set_vl_ranks's own save.
+      // set_vl_ranks already wrote the SQL/JSON folder mirror for the patched
+      // sessions. This call refreshes the in-memory views and writes settings
+      // only; includeFolders=false keeps that path from re-writing folders.
       await persistConfig();
     } catch (e) {
       console.error("set_vl_ranks failed:", e);
@@ -2315,24 +2355,29 @@
 
   // ─── Shared filter model (Feed / History / Folders) ───────────────────────
   // Single source of truth so all three views behave identically. `FilterBar.svelte`
-  // binds to this object directly.
-  let filters = $state({
-    result: "all" as "all" | "success" | "failure",
-    type: "all" as "all" | "raid" | "strike" | "fractal" | "convergence",
-    boss: "all" as string,        // "all" or normalized boss key
-    vlRank: "all" as string,      // "all" | "none" | "any" | specific id
-    cmMode: "all" as "all" | "cm" | "lcm" | "normal" | "quickplay",
-    search: "" as string,
-    datePreset: "all" as "all" | "today" | "7d" | "30d" | "month" | "custom",
-    dateFrom: "" as string,       // "YYYY-MM-DD" (from custom range)
-    dateTo: "" as string,         // "YYYY-MM-DD" (from custom range)
-    timeFrom: "" as string,       // "HH:MM" optional time-of-day lower bound
-    timeTo: "" as string,         // "HH:MM" optional time-of-day upper bound
-    profession: "all" as string | number, // "all" or a PROFESSIONS key / elite_spec id
-    professionKind: "all" as "all" | "core" | "spec",
-    hasNotes: false as boolean, // true = only show logs with notes attached
-    isFavorite: false as boolean, // true = only show favorited logs
-  });
+    // mutates this object directly and asks for a change; replace the object so the
+    // parent's derived filters re-run (mutating a prop in place is not reliably tracked).
+    let filters = $state({
+      result: "all" as "all" | "success" | "failure",
+      type: "all" as "all" | "raid" | "strike" | "fractal" | "convergence",
+      boss: "all" as string,        // "all" or normalized boss key
+      vlRank: "all" as string,      // "all" | "none" | "any" | specific id
+      cmMode: "all" as "all" | "cm" | "lcm" | "normal" | "quickplay",
+      search: "" as string,
+      datePreset: "all" as "all" | "today" | "7d" | "30d" | "month" | "custom",
+      dateFrom: "" as string,       // "YYYY-MM-DD" (from custom range)
+      dateTo: "" as string,         // "YYYY-MM-DD" (from custom range)
+      timeFrom: "" as string,       // "HH:MM" optional time-of-day lower bound
+      timeTo: "" as string,         // "HH:MM" optional time-of-day upper bound
+      profession: "all" as string | number, // "all" or a PROFESSIONS key / elite_spec id
+      professionKind: "all" as "all" | "core" | "spec",
+      hasNotes: false as boolean, // true = only show logs with notes attached
+      isFavorite: false as boolean, // true = only show favorited logs
+    });
+
+    function handleFilterChange() {
+      filters = { ...filters };
+    }
   let sound_notifications = $state(true);
   let desktop_notifications = $state(true);
   let prefersReducedMotion = $state(false);
@@ -4196,7 +4241,7 @@
       if (!session.logs.some(l => l.file_path === filePath)) {
         session.logs = [...session.logs, log];
         sessions = [...sessions];
-        persistConfig();
+        persistConfig(true);
       }
     }
   }
@@ -4211,7 +4256,7 @@
         }
       }
       sessions = [...sessions];
-      persistConfig();
+      persistConfig(true);
     }
   }
 
@@ -4232,7 +4277,7 @@
       if (sf) {
         sf.logs = sf.logs.filter((l) => l.file_path !== filePath);
         sessions = [...sessions];
-        persistConfig();
+        persistConfig(true);
       }
     }
   }
@@ -4288,7 +4333,7 @@
       }
     }
     sessions = [...sessions];
-    persistConfig();
+    persistConfig(true);
   }
 
   function moveGroupLogsToSubFolder(sessionId: string, logs: UploadRecord[], subFolderIdParam: string | null) {
@@ -4321,7 +4366,7 @@
       };
       sessions = [...sessions, newSession];
       newSessionName = "";
-      persistConfig();
+      persistConfig(true);
       newFolderModalOpen = false;
       return newSession.id;
     }
@@ -4329,7 +4374,7 @@
   function deleteSession(id: string) {
     sessions = sessions.filter(s => s.id !== id);
     if (activeSessionId === id) activeSessionId = null;
-    persistConfig();
+    persistConfig(true);
   }
 
   // Rename a Folder (used by the in-card rename in the Folders tab gallery).
@@ -4340,7 +4385,7 @@
       s.name = editFolderName.trim().substring(0, 32);
       s.color = editFolderColor;
       sessions = [...sessions];
-      persistConfig();
+      persistConfig(true);
     }
     newFolderModalOpen = false;
     editFolderId = null;
@@ -4653,7 +4698,9 @@
               filePaths: [log.file_path],
             }) as any;
             if (result.historyRemoved > 0) {
-              removeDeletedLogsFromFeed([log.file_path]);
+              // History + file delete is History-scoped: leave the Upload Feed
+              // snapshot (and any Folder entry) intact. The Feed entry stays
+              // visible and can be deleted separately if the user wants it gone.
               allHistory = allHistory.filter(u => u.file_path !== log.file_path);
               filteredHistory = filteredHistory.filter(u => u.file_path !== log.file_path);
               if (historyFilteredTotal > 0) historyFilteredTotal--;
@@ -4688,7 +4735,8 @@
                   filePaths: paths,
                 }) as any;
                 if (result.historyRemoved > 0) {
-                  removeDeletedLogsFromFeed(paths);
+                  // Same independence rule as the single delete: remove History
+                  // + file only; Feed snapshots and Folder entries stay.
                   allHistory = allHistory.filter(u => !paths.includes(u.file_path));
                   filteredHistory = filteredHistory.filter(u => !paths.includes(u.file_path));
                   if (historyFilteredTotal > 0) {
@@ -4711,20 +4759,7 @@
           );
         }
 
-  // Remove deleted logs from the live Uploads Feed. History is already gone
-    // after a successful backend call. Folder entries are intentionally left
-    // untouched: deleting from History is the primary cleanup, and error logs
-    // saved into a Folder are rare enough that a stale folder entry is acceptable.
-    function removeDeletedLogsFromFeed(paths: string[]) {
-      if (paths.length === 0) return;
-      const pathSet = new Set(paths);
-      uploads = uploads.filter(u => !pathSet.has(u.file_path));
-      persistFeed();
-      for (const p of paths) deletedPaths.add(p);
-      deletedPaths = new Set(deletedPaths);
-    }
-
-        // Caps the in-RAM working set so a huge history can't blow up memory or make
+  // Caps the in-RAM working set so a huge history can't blow up memory or make
   // every filter change an O(n) sweep over tens of thousands of records. For
   // normal history sizes (hundreds–low thousands) this is invisible — we still
   // load everything. Only when history exceeds the cap do we keep the most
@@ -4750,50 +4785,57 @@
   }
 
   // ── Uploads Feed persistence (Option B) ────────────────────────────────
-  // The Feed is in-memory; we persist ONLY the ordered file_path list to
-  // feed.json and resolve it against history.json on launch — so a restart
-  // restores "the logs I had open" faithfully without duplicating record data.
+    // The Feed is in-memory; each entry carries its own full UploadRecord snapshot.
+    // `save_feed_entries` writes the ordered snapshots to SQL and keeps the path
+    // list in feed.json for old-app rollback — so a restart restores the exact
+    // cards without consulting History, and a missing snapshot is explicit.
   let feedSaveTimer: ReturnType<typeof setTimeout> | null = null;
   function persistFeed() {
-    // Debounced: the listener fires rapidly during live uploads.
-    if (feedSaveTimer) clearTimeout(feedSaveTimer);
-    feedSaveTimer = setTimeout(() => {
-      const paths = uploads.map((u) => u.file_path).filter(Boolean);
-      invoke("save_feed", { paths }).catch((err) =>
-        console.error("Failed to persist feed:", err)
-      );
-    }, 600);
-  }
-
-  function logLivesInFolder(filePath: string): boolean {
-    return sessions.some((s) =>
-      s.logs.some((l) => l.file_path === filePath) ||
-      (s.subfolders ?? []).some((sf: any) => sf.logs.some((l: any) => l.file_path === filePath))
-    );
-  }
-
-  // Rebuild the Feed from the persisted path order, resolved against history.
-  async function reseedFeed() {
-    let saved: string[] = [];
-    try {
-      saved = (await invoke("get_feed")) as string[];
-    } catch (err) {
-      console.error("Failed to load feed order:", err);
-      return;
+      // Debounced: the listener fires rapidly during live uploads.
+      if (feedSaveTimer) clearTimeout(feedSaveTimer);
+      feedSaveTimer = setTimeout(() => {
+        const entries = uploads.map((u) => ({
+          filePath: u.file_path,
+          record: u.missing_from_history ? null : u,
+        }));
+        invoke("save_feed_entries", { entries }).catch((err) =>
+          console.error("Failed to persist feed:", err)
+        );
+      }, 600);
     }
-    if (saved.length === 0) return;
-    const byPath = new Map(allHistory.map((h) => [h.file_path, h]));
-    const reseeded: UploadRecord[] = [];
-    for (const p of saved) {
-      // Drop paths the user deleted, that now live in a Folder, or that no
-      // longer exist in history (e.g. cleared History).
-      if (!p || deletedPaths.has(p) || logLivesInFolder(p)) continue;
-      const rec = byPath.get(p);
-      if (rec) reseeded.push(rec);
+
+    function canonicalPath(path: string): string {
+      return path.trim().replace(/\//g, "\\").toLowerCase();
     }
-    // Cap to MAX_FEED_LOGS to match the live-feed bound.
-    uploads = reseeded.slice(0, MAX_FEED_LOGS);
-  }
+
+    function missingFeedRecord(filePath: string): UploadRecord {
+      const name = filePath.split(/[\\/]/).pop() || filePath;
+      return {
+        file_name: name,
+        file_path: filePath,
+        timestamp: "",
+        status: "Missing",
+        missing_from_history: true,
+      };
+    }
+
+    // Rebuild the Feed from persisted snapshots. No History/Folder lookup:
+    // each entry carries its own record, and a missing snapshot is explicit.
+    async function reseedFeed() {
+      let entries: FeedEntry[] = [];
+      try {
+        entries = (await invoke("get_feed_entries")) as FeedEntry[];
+      } catch (err) {
+        console.error("Failed to load feed order:", err);
+        return;
+      }
+      if (entries.length === 0) return;
+      const reseeded = entries
+        .map((entry) => entry.record ?? missingFeedRecord(entry.filePath))
+        .filter((log) => !!log.file_path);
+      // Cap to MAX_FEED_LOGS to match the live-feed bound.
+      uploads = reseeded.slice(0, MAX_FEED_LOGS);
+    }
 
   let groupedFeed = $derived.by(() => {
     const items: FeedItem[] = [];
@@ -5219,9 +5261,20 @@
       loadCaptureSession();
 
       unlistenUpload = await listen<UploadRecord>("upload-status", (event) => {
-        const r = event.payload;
-                // Ignore re-emissions of paths the user deleted from the feed.
-                if (deletedPaths.has(r.file_path)) return;
+              const r = event.payload;
+                      // Ignore re-emissions of paths the user deleted from the feed.
+                      if (deletedPaths.has(r.file_path)) return;
+
+                      // Keep the queue drawer's skip reason in sync with the
+                      // upload-status detail (e.g. "Min fight: 7.0s (limit 10s)").
+                      if (r.status === "Skipped" && r.error_msg) {
+                        const qIdx = uploadQueue.findIndex((q) => q.file_path === r.file_path);
+                        if (qIdx !== -1) {
+                          const nextQueue = [...uploadQueue];
+                          nextQueue[qIdx] = { ...nextQueue[qIdx], reason: r.error_msg };
+                          uploadQueue = nextQueue;
+                        }
+                      }
 
                 // ── Missing-log batch live status ───────────────────────────────
                 // The backend keeps a snapshot of the batch and returns it on Start;
@@ -5754,7 +5807,7 @@
     activeReplayUrl = null;
   }
 
-  async function persistConfig() {
+  async function persistConfig(includeFolders = false) {
     try {
       await invoke("save_config", {
         newConfig: {
@@ -5785,7 +5838,8 @@
           app_font,
           app_sidebar_open: sidebarOpen,
           gw2_accounts: $state.snapshot(gw2_accounts),
-        }
+        },
+        includeFolders,
       });
     } catch (err) {
       console.error("Failed to save config:", err);
@@ -5995,7 +6049,7 @@ async function testWebhook(wh: any) {
     };
     session.subfolders = [...session.subfolders, newSub];
     sessions = [...sessions];
-    persistConfig();
+    persistConfig(true);
     if (highlight) {
       creatingSubFolderId = newSub.id;
       setTimeout(() => { if (creatingSubFolderId === newSub.id) creatingSubFolderId = null; }, 900);
@@ -6017,7 +6071,7 @@ async function testWebhook(wh: any) {
         }
         session.subfolders = session.subfolders.filter(sf => sf.id !== subFolderId);
         sessions = [...sessions];
-        persistConfig();
+        persistConfig(true);
       }
     }
   }
@@ -6029,7 +6083,7 @@ async function testWebhook(wh: any) {
       if (sf && name.trim()) {
         sf.name = name.trim().substring(0, 60);
         sessions = [...sessions];
-        persistConfig();
+        persistConfig(true);
       }
     }
     renamingSubFolderId = null;
@@ -6043,7 +6097,7 @@ async function testWebhook(wh: any) {
       if (sf) {
         sf.color = color;
         sessions = [...sessions];
-        persistConfig();
+        persistConfig(true);
       }
     }
     recoloringSubFolderId = null;
@@ -6099,7 +6153,7 @@ async function testWebhook(wh: any) {
         }
       }
       sessions = [...sessions];
-      persistConfig();
+      persistConfig(true);
     }
   }
 
@@ -6204,10 +6258,10 @@ async function testWebhook(wh: any) {
     wingman_enabled; wingman_account; use_backup_dps; max_concurrent_uploads;
     watch_stability_delay_ms; watch_poll_interval_ms; max_upload_retries; min_log_seconds;
     reduce_motion; hide_on_startup; wvw_enabled; accent; compact_mode;
-    // Sessions/folders and the font are excluded: each persists immediately
-    // (folder ops and the font dropdown call persistConfig() directly), so
-    // watching them here would fire the autosave effect (and its "Unsaved
-    // settings changes" toast) for a change that is already saved.
+    // Sessions/folders and the font are excluded from the autosave watcher:
+    // folder operations call persistConfig(true), settings autosave uses
+    // persistConfig(false), and the font persists directly. Watching them here
+    // would fire the autosave effect/toast for changes that are already saved.
     JSON.stringify(gw2_accounts);
     JSON.stringify(discord_webhooks);
     if (!configLoaded) return;
@@ -6256,6 +6310,7 @@ async function testWebhook(wh: any) {
           app_sidebar_open: sidebarOpen,
           gw2_accounts: $state.snapshot(gw2_accounts),
         },
+        includeFolders: false,
       });
       saveMessage = "Settings saved and watcher updated!";
       settingsDirty = false;
@@ -7857,7 +7912,7 @@ async function testWebhook(wh: any) {
     </div>
   </aside>
 
-  <section class="content-area">
+    <section class="content-area">
     {#if eiRuntimeNotice}
       <div style="display:flex; align-items:center; gap:10px; padding:9px 12px; margin-bottom:10px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.4); border-radius:8px; font-size:12px; color:rgba(255,255,255,0.9);">
         <i class="fa-solid fa-triangle-exclamation" style="color:#f59e0b; font-size:14px;"></i>
@@ -7877,8 +7932,9 @@ async function testWebhook(wh: any) {
           <p class="feed-subtitle">Drag .evtc/.zevtc files here or configure a watch folder in Settings</p>
         </div>
         <FilterBar
-          {filters}
-          bosses={distinctBossOptions(uploads)}
+                {filters}
+                onchange={handleFilterChange}
+                bosses={distinctBossOptions(uploads)}
           vlRanks={vlDropdownRanks(filters.cmMode)}
           professions={PROFESSION_OPTIONS}
           professionGroups={PROFESSION_GROUPS}
@@ -8033,8 +8089,28 @@ async function testWebhook(wh: any) {
               <p>Try clearing your active filters or drag a new log onto the window.</p>
             </div>
           {:else}
-            <div class="records-list">
-              {#each groupedFeed as item}
+                      {#if filteredUploads.some((log) => log.missing_from_history)}
+                        <div class="feed-missing-panel">
+                          <div class="feed-missing-title">Missing from History</div>
+                          {#each filteredUploads.filter((log) => log.missing_from_history) as log (log.file_path)}
+                            <div class="feed-missing-row">
+                              <div>
+                                <strong>{log.file_name || log.file_path}</strong>
+                                <div class="feed-missing-path">{log.file_path}</div>
+                              </div>
+                              <button
+                                class="action-btn btn-delete"
+                                onclick={() => deleteLogGroup([log.file_path])}
+                                title="Remove this missing entry from the Feed"
+                              >
+                                <i class="fa-solid fa-trash-can"></i>
+                              </button>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                      <div class="records-list">
+                        {#each groupedFeed as item}
                 {#if item.kind === "wing"}
                   {@const wingLogs: UploadRecord[] = item.bossBuckets.flatMap((b: { logs: UploadRecord[] }) => b.logs)}
                   {@const isCollapsed = wingCollapsed[item.wingIdx] !== false}
@@ -8263,8 +8339,9 @@ async function testWebhook(wh: any) {
           <h2 class="feed-title">Uploads History</h2>
         </div>
         <FilterBar
-          {filters}
-          bosses={distinctBossOptions(allHistory)}
+                {filters}
+                onchange={handleFilterChange}
+                bosses={distinctBossOptions(allHistory)}
           vlRanks={vlDropdownRanks(filters.cmMode)}
           professions={PROFESSION_OPTIONS}
           professionGroups={PROFESSION_GROUPS}
@@ -9299,8 +9376,9 @@ async function testWebhook(wh: any) {
               {activeSession.name}
             </h2>
             <FilterBar
-              {filters}
-              bosses={distinctBossOptions(sessionDisplayPool(activeSession))}
+                          {filters}
+                          onchange={handleFilterChange}
+                          bosses={distinctBossOptions(sessionDisplayPool(activeSession))}
               vlRanks={vlDropdownRanks(filters.cmMode)}
               professions={PROFESSION_OPTIONS}
               professionGroups={PROFESSION_GROUPS}
@@ -9466,10 +9544,10 @@ async function testWebhook(wh: any) {
                 <div class="queue-row queue-{q.state}" transition:fly={{ x: -8, duration: prefersReducedMotion ? 0 : 150 }}>
                   <i class="fa-solid {q.state === 'active' ? 'fa-spinner fa-spin' : q.state === 'done' ? 'fa-check' : q.state === 'skipped' ? 'fa-ban' : 'fa-clock'} queue-row-icon"></i>
                   <div class="queue-row-main">
-                    <span class="queue-row-name" title={q.state === 'skipped' ? "Skipped — already in History or filtered by min-fight (no re-upload needed)" : q.file_name}>{q.file_name}</span>
-                                        {#if q.state === 'skipped'}
-                                                              <span class="queue-row-reason">Skipped — History or min-fight</span>
-                                                            {/if}
+                    <span class="queue-row-name" title={q.state === 'skipped' ? (q.reason ? `Skipped — ${q.reason}` : "Skipped — already in History or filtered by min-fight (no re-upload needed)") : q.file_name}>{q.file_name}</span>
+                                                            {#if q.state === 'skipped'}
+                                                                                  <span class="queue-row-reason">{q.reason || "Skipped — History or min-fight"}</span>
+                                                                                {/if}
                   </div>
                   <span class="queue-row-state">{q.state === 'active' ? 'Uploading' : q.state === 'done' ? 'Done' : q.state === 'skipped' ? 'Skipped' : 'Queued'}</span>
                   {#if q.state !== 'done' && q.state !== 'skipped'}

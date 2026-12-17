@@ -72,7 +72,7 @@ pub(crate) fn queue_entries() -> Vec<(String, String)> {
         .map(|item| (item.file_path, item.state))
         .collect()
 }
-// log, not just the active ones. Bounded at 500 entries.
+
 // ─── Live concurrency gate ───────────────────────────────────────────────────
 // Re-readable at runtime so changing max_concurrent_uploads in Settings takes
 // effect without an app restart.
@@ -2225,8 +2225,8 @@ async fn repair_history_cm_flags_legacy_network(app: AppHandle) {
                 None
             };
 
-            // CM: correct when the local parse is confident (Some), regardless of
-            // the previously-stored (possibly wrong) value.
+            // CM: correct when the local parse is confident (Some), even when
+            // the stored value is stale or wrong.
             if let Some(Some(cm)) = local_cm {
                 if rec.is_cm != Some(cm) {
                     rec.is_cm = Some(cm);
@@ -2448,9 +2448,9 @@ pub async fn repair_history_cerus_empowered_stacks(app: AppHandle) {
             continue;
         }
 
-        // Re-parse the local .zevtc/.evtc with the CORRECTED parser. Pulls that never
-        // reached <=50% HP now return None, so a previously-wrong `Some(stack)` (the
-        // end-of-log stack count from a >50% pull) is corrected to None here.
+        // Re-parse the local .zevtc/.evtc with the corrected parser. Pulls that
+        // never reach <=50% HP now return None, correcting a stale end-of-log
+        // stack count from a >50% pull to None here.
         let path = std::path::Path::new(&rec.file_path);
         if !path.exists() {
             continue;
@@ -2589,10 +2589,10 @@ pub async fn repair_history_group_dps(app: AppHandle) {
     }
 }
 
-/// One-time self-heal: re-derive auto-awarded VL ranks for pre-fix history entries
-/// that were wrongly tagged (a Legendary CM kill previously awarded the plain CM
-/// rank because `auto_rank_for` matched the first auto rule, not the strictest).
-/// Corrects only auto-awarded ranks — any rank the user set manually is left alone.
+/// One-time self-heal: re-derive auto-awarded VL ranks for history entries
+/// that carry a plain CM rank where the stricter Legendary CM rank applies.
+/// Corrects only auto-awarded ranks — any rank the user set manually is left
+/// alone.
 pub async fn repair_history_vl_ranks(app: AppHandle) {
     let snapshot = crate::config::load_history(&app);
     if snapshot.is_empty() {
@@ -2750,13 +2750,10 @@ pub async fn repair_history_story_classification(app: AppHandle) {
                             rec.is_cm = json.get("isCM").and_then(|v| v.as_bool());
                         }
                         if rec.is_lcm.is_none() {
-                            // Capture LCM at enrichment time too — previously only
-                            // is_cm was set here, so every post-upload record had
-                            // is_lcm == None until the (separate) repair sweep ran,
-                            // and that sweep used a case-sensitive field lookup that
-                            // missed dps.report's `isLegendaryCM`. Net result: LCM
-                            // fights like Ura Legendary CM displayed as plain CM.
-                            // For Ura, EI doesn't expose isLegendaryCM in JSON.
+                            // Capture LCM at enrichment time too so every post-upload
+                            // record has is_lcm populated without waiting for the
+                            // separate repair sweep. dps.report's `isLegendaryCM`
+                            // lookup is case-sensitive; for Ura, EI doesn't expose it.
                             // Trust local EVTC parse (HP threshold).
                             let from_dps = is_legendary_cm(&json);
                             let from_local = rec.is_lcm == Some(true);
@@ -2894,11 +2891,8 @@ pub(crate) async fn spawn_upload(
     // Register EVERY received file in the live queue IMMEDIATELY — BEFORE any
     // skip/dedup gate — so the footer drawer shows the ENTIRE batch the user
     // dragged, including logs we end up skipping (already in History) or that
-    // finish instantly. Previously the dedup `return` ran before registration,
-    // so a re-dragged (already-uploaded) log never appeared in the drawer — the
-    // exact "2 of 5 invisible" the user hit when re-testing with the same files.
-    // Clear any stale terminal entry first so a re-processed log doesn't get
-    // stuck in "queued" (which caused an infinite queue loop).
+    // finish instantly. Clear any stale terminal entry first so a re-processed
+    // log doesn't get stuck in "queued".
     queue_remove(&file_path);
     queue_upsert(QueueItem {
         file_path: file_path.clone(),
@@ -3320,74 +3314,10 @@ async fn upload_file(
     // 1. Wait for stability first, so the file has been fully written by ArcDPS.
     wait_for_file_stability(&path).await;
 
-    // 1b. In-flight min-fight check: read only the header/first-last events.
-        //     If the log is too short, skip it before reading/uploading the body.
-        //     With deletion enabled the file is removed from the log folder and
-        //     the marker is cleared so a re-scan will not show it again.
-        if (check_min_fight || delete_min_fight) && !manual && cfg.min_log_seconds > 0.0 {
-            if let Some(duration) = evtc_parser::parse_duration_file(&path) {
-                if is_min_fight_duration(Some(duration), cfg.min_log_seconds) {
-                    if delete_min_fight {
-                        if let Err(e) = crate::missing_logs::delete_short_log_file(
-                            &file_path,
-                            &cfg.logs_directory,
-                        ) {
-                            let _ = app.emit(
-                                "upload-status",
-                                serde_json::json!({
-                                    "file_name": file_name,
-                                    "file_path": file_path,
-                                    "status": "Failed",
-                                    "stage": "Failed",
-                                    "success": false,
-                                    "duration": duration,
-                                    "error_msg": e,
-                                }),
-                            );
-                            queue_mark_failed(&file_path, &app);
-                            return UploadOutcome::Failed;
-                        }
-                        let _ = crate::missing_logs::clear_min_fight_skipped(&app, &file_path);
-                        let _ = app.emit(
-                            "upload-status",
-                            serde_json::json!({
-                                "file_name": file_name,
-                                "file_path": file_path,
-                                "status": "Deleted",
-                                "stage": "Deleted",
-                                "success": false,
-                                "duration": duration,
-                                "error_msg": format!(
-                                    "Deleted: min fight {:.1}s (limit {:.0}s)",
-                                    duration, cfg.min_log_seconds
-                                ),
-                            }),
-                        );
-                        queue_mark_skipped(&file_path, &app);
-                        return UploadOutcome::Skipped;
-                    }
-
-                    let _ = crate::missing_logs::mark_min_fight_skipped(&app, &file_path);
-                    let _ = app.emit(
-                        "upload-status",
-                        serde_json::json!({
-                            "file_name": file_name,
-                            "file_path": file_path,
-                            "status": "Skipped",
-                            "stage": "Skipped",
-                            "success": false,
-                            "duration": duration,
-                            "error_msg": format!(
-                                "Min fight: {:.1}s (limit {:.0}s)",
-                                duration, cfg.min_log_seconds
-                            ),
-                        }),
-                    );
-                    queue_mark_skipped(&file_path, &app);
-                    return UploadOutcome::Skipped;
-                }
-            }
-        }
+    // Min-fight is checked below, after the full file has been parsed. The
+    // fast duration helper can stop at the first combat-end marker (or mistake
+    // ordinary statechanges for log markers), so it must never decide whether
+    // to skip a valid log. The full parse below is authoritative.
 
     // 2. Read file bytes
     let mut file_bytes_opt: Option<Vec<u8>> = None;
@@ -3482,35 +3412,71 @@ async fn upload_file(
                     }
                 };
 
-    // Pre-emptive skip check: Parse duration locally and check min fight time.
+    // Pre-emptive skip check: parse the full file and check min fight time.
     // NOTE: a MANUAL upload (drag/picker/re-upload) is exempt — the user explicitly
     // chose that file, so we must never silently drop it. A short CA wipe, for
     // example, would otherwise be permanently blacklisted into deleted_paths.json
     // and then BOTH drag and the watcher would skip it forever (see issue where CA
-    // logs stopped being picked up). For auto (watcher) uploads we still skip a
-    // too-short log, but we do NOT persist it to deleted_paths — only skip this
-    // event. Persisting here is what created the silent ban loop.
+    // logs stopped being picked up). For auto (watcher) uploads we still skip or
+    // delete a too-short log, but we do NOT persist it to deleted_paths — only record
+    // a min-fight skip/deletion for the missed-log scan. Persisting to deleted_paths
+    // here is what created the silent ban loop.
     let local_duration = evtc_parser::parse_full_fight_duration(&file_bytes)
             .or_else(|| evtc_parser::parse_duration(&file_bytes));
 
-        if !manual && cfg.min_log_seconds > 0.0 {
+    if (check_min_fight || delete_min_fight) && !manual && cfg.min_log_seconds > 0.0 {
         if let Some(d) = local_duration {
-            if d > 0.0 && d < cfg.min_log_seconds {
-                            // Too short for an auto upload: skip THIS event only (no blacklist).
-                            // Emit a terminal Skipped record so the missing batch can show why
-                            // this file did not upload, and keep the queue entry from lingering
-                            // in "active".
-                            record.status = "Skipped".to_string();
+            if is_min_fight_duration(Some(d), cfg.min_log_seconds) {
+                if delete_min_fight {
+                    // Remove the short log and clear the skip marker so a re-scan
+                    // will not show it again.
+                    match crate::missing_logs::delete_short_log_file(
+                        &file_path,
+                        &cfg.logs_directory,
+                    ) {
+                        Ok(()) => {
+                            let _ = crate::missing_logs::clear_min_fight_skipped(&app, &file_path);
+                            record.status = "Deleted".to_string();
                             record.error_msg = Some(format!(
-                                "Min fight: {:.1}s (limit {:.0}s)",
+                                "Deleted: min fight {:.1}s (limit {:.0}s)",
                                 d, cfg.min_log_seconds
                             ));
                             let _ = app.emit("upload-status", record.clone());
-                                                        queue_mark_skipped(&file_path, &app);
-                                                        return UploadOutcome::Skipped;
-                                                    }
+                            queue_mark_skipped(&file_path, &app);
+                            return UploadOutcome::Skipped;
+                        }
+                        Err(e) => {
+                            record.status = "Failed".to_string();
+                            record.error_msg = Some(e.clone());
+                            let _ = app.emit("upload-status", record.clone());
+                            queue_mark_failed(&file_path, &app);
+                            return UploadOutcome::Failed;
+                        }
+                    }
+                }
+
+                // Too short for an auto upload: skip this event and record it as a
+                // min-fight skip so the missed-log scan can count it. This is not a
+                // deleted_paths ban; the full parse above is authoritative, so valid
+                // logs are never mis-skipped.
+                let _ = crate::missing_logs::mark_min_fight_skipped(
+                    &app,
+                    &file_path,
+                    Some(d),
+                    Some(cfg.min_log_seconds),
+                );
+                record.status = "Skipped".to_string();
+                record.error_msg = Some(format!(
+                    "Min fight: {:.1}s (limit {:.0}s)",
+                    d, cfg.min_log_seconds
+                ));
+                let _ = app.emit("upload-status", record.clone());
+                queue_mark_skipped(&file_path, &app);
+                return UploadOutcome::Skipped;
+            }
         }
     }
+
 
     // Now emit the "Queued" status so the UI knows we are uploading it
     record.stage = Some("Queued".to_string());
@@ -6551,7 +6517,7 @@ fn raw_cache_put(app: &AppHandle, permalink: String, raw: Value) {
             let _ = std::fs::rename(tmp_path, path);
         }
     }
-    // Bound the on-disk log_cache/ (previously unbounded → grew forever).
+    // Bound the on-disk log_cache/ so it cannot grow without limit.
     raw_cache_prune_disk(app);
 }
 
@@ -6929,9 +6895,8 @@ pub async fn get_log_full(app: AppHandle, permalink: String) -> Result<LogFull, 
                 let mut changed = false;
                 // Mode flags set by EI enrichment at upload time are authoritative.
                 // This manual refresh only fills missing values or upgrades to
-                // CM/LCM — it never downgrades an existing CM/LCM flag (dps.report
-                // does not reliably report Ura LCM, which previously flipped the
-                // card back to CM).
+                // CM/LCM — it never downgrades an existing CM/LCM flag, because
+                // dps.report does not reliably report Ura LCM.
                 if rec_copy.is_cm.is_none() {
                     rec_copy.is_cm = api_cm;
                     changed = true;
@@ -7034,7 +6999,7 @@ pub fn shape_log_stats(json: &Value) -> LogStats {
         .unwrap_or("Encounter")
         .to_string();
 
-    // buffMap: id (as string) -> { name, ... }. Used to label boon columns.
+    // buffMap: id (as string) -> { name, ... }. Labels boon columns.
     let buff_map = json.get("buffMap").and_then(|v| v.as_object());
 
     // Targets (bosses): the `targets[]` array order matches each player's

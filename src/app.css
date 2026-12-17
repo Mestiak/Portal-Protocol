@@ -1395,6 +1395,39 @@ input:focus {
   transition: opacity 0.2s ease;
 }
 
+/* ── Feed Missing Snapshot ─────────────────────────────────────────────── */
+.feed-missing-panel {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--card);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.feed-missing-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.feed-missing-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+}
+.feed-missing-row:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+}
+.feed-missing-path {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  word-break: break-all;
+  margin-top: 2px;
+}
+
 .log-card {
   position: relative;
   overflow: visible;
