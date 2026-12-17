@@ -2837,12 +2837,12 @@ pub async fn start_upload_loop(
             // Auto (watcher) path — subject to the min-time skip.
             maybe_path = rx.recv() => {
                 let path = match maybe_path { Some(p) => p, None => break };
-                spawn_upload(&app, &client, path, false, true).await;
+                spawn_upload(&app, &client, path, false, true, false).await;
                             }
                             // Manual path — never auto-skipped.
                             maybe_path = manual_rx.recv() => {
                                 let path = match maybe_path { Some(p) => p, None => continue };
-                                spawn_upload(&app, &client, path, true, false).await;
+                                spawn_upload(&app, &client, path, true, false, false).await;
             }
         }
     }
@@ -2857,6 +2857,7 @@ pub(crate) async fn spawn_upload(
     path: PathBuf,
     manual: bool,
     check_min_fight: bool,
+    delete_min_fight: bool,
 ) -> tauri::async_runtime::JoinHandle<()> {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
@@ -2952,7 +2953,7 @@ pub(crate) async fn spawn_upload(
                 emit_queue(&emit_handle);
                 return tauri::async_runtime::spawn(async move {
                                     let _permit = permit;
-                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight, delete_min_fight).await;
                                     finish_queue(&fp_key, &emit_handle, outcome);
                                 });
                             } else {
@@ -2963,7 +2964,7 @@ pub(crate) async fn spawn_upload(
                                 });
                                 emit_queue(&emit_handle);
                                 return tauri::async_runtime::spawn(async move {
-                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight, delete_min_fight).await;
                                     finish_queue(&fp_key, &emit_handle, outcome);
                                 });
                             }
@@ -3270,6 +3271,7 @@ async fn upload_file(
     path: PathBuf,
     manual: bool,
     check_min_fight: bool,
+    delete_min_fight: bool,
 ) -> UploadOutcome {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
@@ -3310,14 +3312,14 @@ async fn upload_file(
     }
 
     // 1. Wait for stability first, so the file has been fully written by ArcDPS.
-        wait_for_file_stability(&path).await;
+    wait_for_file_stability(&path).await;
 
-        // Min-fight is checked below, after the full file has been parsed. The
-        // fast duration helper can stop at the first combat-end marker (or mistake
-        // ordinary statechanges for log markers), so it must never decide whether
-        // to skip a valid log. The full parse below is authoritative.
+    // Min-fight is checked below, after the full file has been parsed. The
+    // fast duration helper can stop at the first combat-end marker (or mistake
+    // ordinary statechanges for log markers), so it must never decide whether
+    // to skip a valid log. The full parse below is authoritative.
 
-        // 2. Read file bytes
+    // 2. Read file bytes
     let mut file_bytes_opt: Option<Vec<u8>> = None;
     for _ in 0..5 {
         match read_file_shared(&path) {
@@ -3415,16 +3417,44 @@ async fn upload_file(
     // chose that file, so we must never silently drop it. A short CA wipe, for
     // example, would otherwise be permanently blacklisted into deleted_paths.json
     // and then BOTH drag and the watcher would skip it forever (see issue where CA
-    // logs stopped being picked up). For auto (watcher) uploads we still skip a
-    // too-short log, but we do NOT persist it to deleted_paths — only record a
-    // min-fight skip for the missed-log scan. Persisting to deleted_paths here is
-    // what created the silent ban loop.
+    // logs stopped being picked up). For auto (watcher) uploads we still skip or
+    // delete a too-short log, but we do NOT persist it to deleted_paths — only record
+    // a min-fight skip/deletion for the missed-log scan. Persisting to deleted_paths
+    // here is what created the silent ban loop.
     let local_duration = evtc_parser::parse_full_fight_duration(&file_bytes)
             .or_else(|| evtc_parser::parse_duration(&file_bytes));
 
-    if check_min_fight && !manual && cfg.min_log_seconds > 0.0 {
+    if (check_min_fight || delete_min_fight) && !manual && cfg.min_log_seconds > 0.0 {
         if let Some(d) = local_duration {
             if is_min_fight_duration(Some(d), cfg.min_log_seconds) {
+                if delete_min_fight {
+                    // Remove the short log and clear the skip marker so a re-scan
+                    // will not show it again.
+                    match crate::missing_logs::delete_short_log_file(
+                        &file_path,
+                        &cfg.logs_directory,
+                    ) {
+                        Ok(()) => {
+                            let _ = crate::missing_logs::clear_min_fight_skipped(&app, &file_path);
+                            record.status = "Deleted".to_string();
+                            record.error_msg = Some(format!(
+                                "Deleted: min fight {:.1}s (limit {:.0}s)",
+                                d, cfg.min_log_seconds
+                            ));
+                            let _ = app.emit("upload-status", record.clone());
+                            queue_mark_skipped(&file_path, &app);
+                            return UploadOutcome::Skipped;
+                        }
+                        Err(e) => {
+                            record.status = "Failed".to_string();
+                            record.error_msg = Some(e.clone());
+                            let _ = app.emit("upload-status", record.clone());
+                            queue_mark_failed(&file_path, &app);
+                            return UploadOutcome::Failed;
+                        }
+                    }
+                }
+
                 // Too short for an auto upload: skip this event and record it as a
                 // min-fight skip so the missed-log scan can count it. This is not a
                 // deleted_paths ban; the full parse above is authoritative, so valid
@@ -3446,6 +3476,7 @@ async fn upload_file(
             }
         }
     }
+
 
     // Now emit the "Queued" status so the UI knows we are uploading it
     record.stage = Some("Queued".to_string());

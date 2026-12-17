@@ -1668,6 +1668,7 @@ pub fn run() {
                         crate::missing_logs::scan_missing_logs,
                         crate::missing_logs::get_missing_logs_page,
                         crate::missing_logs::start_missing_uploads,
+                        crate::missing_logs::delete_min_fight_logs,
                         clear_history,
             crate::uploader::backfill_dps_history,
                         crate::uploader::backfill_mode_history,

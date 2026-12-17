@@ -2042,6 +2042,7 @@ pub fn parse_duration_file(path: &std::path::Path) -> Option<f64> {
     }
 
     // First/last events aren't the log markers; fall back to a full scan.
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     parse_duration_slice(&bytes)
@@ -3882,6 +3883,7 @@ mod quick_play_tests {
 #[cfg(test)]
 mod cm_detection_tests {
     use super::parse_is_cm;
+    use crate::evtc_parser::parse_duration_file;
 
     fn push_event(data: &mut Vec<u8>, value: u32) {
         let mut ev = vec![0u8; 64];
@@ -3911,6 +3913,30 @@ mod cm_detection_tests {
         data
     }
 
+    fn build_duration_log(events: &[(u64, u8)]) -> Vec<u8> {
+        let mut data = b"EVTC".to_vec();
+        data.extend_from_slice(&[0u8; 8]); // build date
+        data.push(1); // revision 1
+        data.extend_from_slice(&0u16.to_le_bytes()); // boss id
+        data.push(0); // padding
+        data.extend_from_slice(&1u32.to_le_bytes()); // one agent
+
+        let mut agent = vec![0u8; 96];
+        agent[0..8].copy_from_slice(&2000u64.to_le_bytes());
+        data.extend_from_slice(&agent);
+        data.extend_from_slice(&0u32.to_le_bytes()); // zero skills
+
+        for (t, sc) in events {
+            let mut ev = vec![0u8; 64];
+            ev[0..8].copy_from_slice(&t.to_le_bytes());
+            ev[8..16].copy_from_slice(&2000u64.to_le_bytes());
+            ev[16..24].copy_from_slice(&2000u64.to_le_bytes());
+            ev[56] = *sc;
+            data.extend_from_slice(&ev);
+        }
+        data
+    }
+
     #[test]
     fn raid_strike_cm_species_ids_defer_to_ei() {
         // The real logs have 35=false before 35=true; this mirrors that pattern
@@ -3919,6 +3945,29 @@ mod cm_detection_tests {
             let data = build_evtc_with_boss_and_35_events(id, &[0, 1]);
             assert_eq!(parse_is_cm(&data), None, "boss id {id}");
         }
+    }
+
+    #[test]
+    fn parse_duration_uses_last_log_end_not_first() {
+        // A log-end marker must not pin the duration to the first state-change 2;
+        // later events must still extend the measured span.
+        let data = build_duration_log(&[
+            (0, 1),       // log start
+            (91_000, 2),  // first log-end marker (91s)
+            (100_000, 2), // later log-end marker (100s)
+            (101_000, 0), // later combat event (must not shrink duration)
+        ]);
+        let path = std::env::temp_dir().join(format!(
+            "pp-duration-regression-{}-{}.zevtc",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(parse_duration_file(&path), Some(100.0));
+        let _ = std::fs::remove_file(path);
     }
 }
 
