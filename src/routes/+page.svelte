@@ -429,7 +429,7 @@
     // frontend keeps a short "Show more" tail so the modal can page without a
     // separate persisted missing list.
     type MissingStatus = "ready" | "queued" | "active";
-        type MissingBatchStatus = "queued" | "uploading" | "completed" | "failed" | "onHold" | "excluded";
+        type MissingBatchStatus = "queued" | "uploading" | "completed" | "failed" | "onHold" | "excluded" | "deleted";
         interface MissingLogItem {
           path: string;
           name: string;
@@ -470,19 +470,36 @@
                     checkMinFight?: boolean;
                   }
         interface MissingStartOptions {
-                  excludeConvergences: boolean;
-                  checkMinFight: boolean;
-                }
+                          excludeConvergences: boolean;
+                          checkMinFight: boolean;
+                          deleteMinFight: boolean;
+                        }
         interface MissingStartResult {
-          requested: number;
-          enqueued: number;
-          alreadyQueued: number;
-          paused: boolean;
-          error: string | null;
-          items: MissingBatchItem[];
-          excludedConvergences: number;
-          excludedMinFight: number;
-        }
+                  requested: number;
+                  enqueued: number;
+                  alreadyQueued: number;
+                  paused: boolean;
+                  error: string | null;
+                  items: MissingBatchItem[];
+                  excludedConvergences: number;
+                  excludedMinFight: number;
+                }
+                interface MinFightDeleteItem {
+                  path: string;
+                  name: string;
+                  deleted: boolean;
+                  kept: boolean;
+                  durationSec: number | null;
+                  limitSec: number | null;
+                  error: string | null;
+                }
+                interface MinFightDeleteResult {
+                  requested: number;
+                  deleted: number;
+                  kept: number;
+                  failed: number;
+                  items: MinFightDeleteItem[];
+                }
 
         let missingSnapshot = $state<MissingLogsSnapshot | null>(null);
         let missingModalOpen = $state(false);
@@ -495,6 +512,9 @@
         let missingBatchItems = $state<MissingBatchItem[]>([]);
         let missingExcludeConvergences = $state(true);
             let missingExcludeMinFight = $state(false);
+        let missingDeleteMinFight = $state(false);
+        let deletingShortLogs = $state(false);
+        let deleteShortLogsError = $state("");
             // Default the min-fight filter on when Settings sets a threshold; keep the
             // user's choice otherwise. The effect depends only on the setting.
             $effect(() => {
@@ -511,6 +531,7 @@
         let missingBatchCompleted = $derived(missingBatchItems.filter((i) => i.status === "completed").length);
         let missingBatchFailed = $derived(missingBatchItems.filter((i) => i.status === "failed").length);
                 let missingBatchExcluded = $derived(missingBatchItems.filter((i) => i.status === "excluded").length);
+                let missingBatchDeleted = $derived(missingBatchItems.filter((i) => i.status === "deleted").length);
                         let missingBatchLimit = $state(200);
                         let missingBatchActiveItem = $derived(
                           missingBatchItems.find((i) => i.status === "uploading" || i.status === "onHold")
@@ -536,6 +557,27 @@
                   missingBatchItems.some((i) => i.status === "queued" || i.status === "uploading" || i.status === "onHold"),
                 );
                 let missingBatchPaused = $derived(uploadPaused && missingBatchUploading === 0);
+        let missingCanStart = $derived(
+          !!missingSnapshot &&
+            !missingScanning &&
+            !missingStarting &&
+            !missingBatchActive &&
+            ((missingSnapshot.readyCount ?? 0) > 0 ||
+              (missingDeleteMinFight && (missingSnapshot.excludedMinFight ?? 0) > 0)),
+        );
+        let missingPrimaryLabel = $derived.by(() => {
+          if (missingStarting) return "Preparing…";
+          if (missingBatchActive) return "Uploading…";
+          if (missingBatchPaused) return "Paused";
+          if (
+            missingDeleteMinFight &&
+            missingSnapshot &&
+            (missingSnapshot.readyCount ?? 0) === 0 &&
+            (missingSnapshot.excludedMinFight ?? 0) > 0
+          )
+            return "Delete short logs";
+          return "Start missing";
+        });
         let missingBadgeLabel = $derived.by(() => {
           if (missingBatchItems.length === 0) {
             if (missingStartPaused && missingStartPending > 0) return `Queued ${missingStartPending}`;
@@ -548,7 +590,12 @@
                     }
                     if (missingBatchPaused) return "Paused";
                     if (missingBatchFailed > 0) return `Failed ${missingBatchFailed}`;
-          return `Completed ${missingBatchCompleted}`;
+                              if (missingBatchDeleted > 0) {
+                                return missingBatchCompleted > 0
+                                  ? `Completed ${missingBatchCompleted} · Deleted ${missingBatchDeleted}`
+                                  : `Deleted ${missingBatchDeleted}`;
+                              }
+                              return `Completed ${missingBatchCompleted}`;
         });
         let missingBadgeVisible = $derived(
               missingBatchItems.length > 0 || (missingSnapshot?.readyCount ?? 0) > 0,
@@ -595,9 +642,11 @@
             case "onHold":
               return "On hold";
             case "excluded":
-              return "Excluded";
-          }
-        }
+                          return "Excluded";
+                        case "deleted":
+                          return "Deleted";
+                      }
+                    }
 
         function missingBatchStatusIcon(status: MissingBatchStatus): string {
           switch (status) {
@@ -612,15 +661,17 @@
             case "onHold":
               return "fa-pause";
             case "excluded":
-              return "fa-circle-slash";
-          }
-        }
+                          return "fa-circle-slash";
+                        case "deleted":
+                          return "fa-trash-can";
+                      }
+                    }
 
         function updateMissingBatchStatus(path: string, status: MissingBatchStatus, error?: string | null) {
                       const idx = missingBatchItems.findIndex((item) => item.path === path);
                       if (idx === -1) return;
                       const current = missingBatchItems[idx];
-                      const terminal: MissingBatchStatus[] = ["completed", "failed", "excluded"];
+                      const terminal: MissingBatchStatus[] = ["completed", "failed", "excluded", "deleted"];
                       const currentTerminal = terminal.includes(current.status);
                       const nextTerminal = terminal.includes(status);
                       // A terminal row is final; do not let a late duplicate/early stage event
@@ -646,7 +697,7 @@
                                           const next = new Array(missingBatchItems.length);
                                           for (let i = 0; i < missingBatchItems.length; i++) {
                                             const item = missingBatchItems[i];
-                                            if (item.status === "completed" || item.status === "failed" || item.status === "excluded") {
+                                            if (item.status === "completed" || item.status === "failed" || item.status === "excluded" || item.status === "deleted") {
                                               next[i] = item;
                                               continue;
                                             }
@@ -680,9 +731,14 @@
                                               changed = true;
                                               next[i] = { ...item, status: "onHold" as MissingBatchStatus, error: record.error_msg ?? null };
                                             } else if (record.status === "Skipped") {
-                                              changed = true;
-                                              next[i] = { ...item, status: "excluded" as MissingBatchStatus, error: record.error_msg ?? null };
-                                            } else if (record.status === "Processing" || record.status === "Uploading") {
+                                                                                          const isDeleted = (record.error_msg ?? "").startsWith("Deleted:");
+                                                                                          changed = true;
+                                                                                          next[i] = {
+                                                                                            ...item,
+                                                                                            status: (isDeleted ? "deleted" : "excluded") as MissingBatchStatus,
+                                                                                            error: record.error_msg ?? null,
+                                                                                          };
+                                                                                        } else if (record.status === "Processing" || record.status === "Uploading") {
                                               changed = true;
                                               next[i] = { ...item, status: "uploading" as MissingBatchStatus };
                                             } else {
@@ -772,24 +828,26 @@
           try {
             const result = await invoke<MissingStartResult>("start_missing_uploads", {
                           options: {
-                            excludeConvergences: missingExcludeConvergences,
-                            checkMinFight: missingExcludeMinFight,
-                          },
+                                                      excludeConvergences: missingExcludeConvergences,
+                                                      checkMinFight: missingExcludeMinFight,
+                                                      deleteMinFight: missingDeleteMinFight,
+                                                    },
                         });
             if (result.error) missingError = result.error;
             missingBatchLimit = 200;
                         missingBatchItems = result.items ?? [];
-                                    syncMissingBatchWithLiveState();
-                        missingExtraItems = [];
-            missingStartPending = result.enqueued;
+                                                            syncMissingBatchWithLiveState();
+                                                missingExtraItems = [];
+                                                const deletedCount = missingBatchItems.filter((i) => i.status === "deleted").length;
+                                    missingStartPending = result.enqueued;
             missingStartPaused = result.paused;
             await refreshMissingLogs({ showLoading: false });
             const excluded = (result.excludedConvergences ?? 0) + (result.excludedMinFight ?? 0);
             if (result.enqueued > 0) {
               showToast(
                 result.paused
-                  ? `Queued ${result.enqueued} missing log${result.enqueued === 1 ? "" : "s"} — uploads stay paused.${excluded > 0 ? ` ${excluded} excluded.` : ""}`
-                  : `Queued ${result.enqueued} missing log${result.enqueued === 1 ? "" : "s"}.${excluded > 0 ? ` ${excluded} excluded.` : ""}`,
+                  ? `Queued ${result.enqueued} missing log${result.enqueued === 1 ? "" : "s"} — uploads stay paused.${excluded > 0 ? ` ${excluded} excluded.` : ""}${deletedCount > 0 ? ` ${deletedCount} deleted.` : ""}`
+                  : `Queued ${result.enqueued} missing log${result.enqueued === 1 ? "" : "s"}.${excluded > 0 ? ` ${excluded} excluded.` : ""}${deletedCount > 0 ? ` ${deletedCount} deleted.` : ""}`,
                 result.paused ? "default" : "success",
               );
             } else if (!result.error) {
@@ -803,11 +861,67 @@
           } catch (e) {
             missingError = typeof e === "string" ? e : String(e);
           } finally {
-            missingStarting = false;
-          }
-        }
+                      missingStarting = false;
+                    }
+                  }
 
-    async function pauseMissingUploads() {
+              async function deleteShortLogsNow() {
+                    if (deletingShortLogs) return;
+                    deletingShortLogs = true;
+                    deleteShortLogsError = "";
+                    try {
+                      const result = await invoke<MinFightDeleteResult>("delete_min_fight_logs");
+                      const keptErrors = result.items
+                        .filter((item) => item.kept && item.error)
+                        .map((item) => item.error as string);
+                      if (result.deleted > 0) {
+                        showToast(
+                          `Deleted ${result.deleted} short log${result.deleted === 1 ? "" : "s"}.` +
+                            (keptErrors.length > 0 ? ` ${keptErrors[0]}` : ""),
+                          "success",
+                        );
+                      } else {
+                        deleteShortLogsError =
+                          keptErrors[0] ?? "No short logs were deleted.";
+                      }
+                      await refreshMissingLogs({ showLoading: false });
+                    } catch (e) {
+                      deleteShortLogsError = typeof e === "string" ? e : String(e);
+                    } finally {
+                      deletingShortLogs = false;
+                    }
+                  }
+
+              function requestDeleteShortLogs() {
+                    if (deletingShortLogs || missingBatchActive || missingStarting) return;
+                    const count = missingSnapshot?.excludedMinFight ?? 0;
+                    if (count <= 0) return;
+                    openConfirm(
+                      "Delete short logs?",
+                      `${count} log${count === 1 ? "" : "s"} shorter than your min-fight limit will be permanently deleted from the log folder. This cannot be undone.`,
+                      () => deleteShortLogsNow(),
+                    );
+                  }
+
+              function requestStartMissingUploads() {
+                    if (missingStarting || missingBatchActive) return;
+                    const count = missingSnapshot?.excludedMinFight ?? 0;
+                    const ready = missingSnapshot?.readyCount ?? 0;
+                    if (missingDeleteMinFight && count > 0) {
+                      openConfirm(
+                        "Delete short logs before upload?",
+                        `${count} short log${count === 1 ? "" : "s"} will be permanently deleted from the log folder. ` +
+                          (ready > 0
+                            ? `${ready} ready log${ready === 1 ? "" : "s"} will be uploaded after that.`
+                            : "There are no ready logs to upload."),
+                        () => startMissingUploads(),
+                      );
+                      return;
+                    }
+                    startMissingUploads();
+                  }
+
+              async function pauseMissingUploads() {
       try {
         await invoke("pause_uploads");
         uploadPaused = true;
@@ -5126,9 +5240,11 @@
                   updateMissingBatchStatus(r.file_path, "uploading");
                 } else if (r.status === "Queued") {
                   updateMissingBatchStatus(r.file_path, "queued");
-                } else if (r.status === "Skipped") {
-                  updateMissingBatchStatus(r.file_path, "excluded", r.error_msg ?? null);
-                }
+                } else if (r.status === "Deleted") {
+                                  updateMissingBatchStatus(r.file_path, "deleted", r.error_msg ?? null);
+                                } else if (r.status === "Skipped") {
+                                  updateMissingBatchStatus(r.file_path, "excluded", r.error_msg ?? null);
+                                }
 
         // ── Store isolation (Feed / History / Folders operate independently) ──
         // A record only belongs in the Uploads Feed if it is NOT already housed in
@@ -10309,8 +10425,28 @@ async function testWebhook(wh: any) {
                               {#if missingSnapshot.excludedConvergences > 0}<br />{/if}
                               {missingSnapshot.excludedMinFight} short log{missingSnapshot.excludedMinFight === 1 ? "" : "s"} hidden while min-fight check is on.
                             {/if}
-                          </span>
-                        {:else}
+                                                      </span>
+                                                      {#if missingSnapshot.excludedMinFight > 0}
+                                                        <div class="missing-short-actions">
+                                                          <span>
+                                                            <strong>{missingSnapshot.excludedMinFight}</strong> short log{missingSnapshot.excludedMinFight === 1 ? "" : "s"}
+                                                            {missingDeleteMinFight ? "will be deleted from the folder." : "are hidden while min-fight check is on."}
+                                                          </span>
+                                                          <button
+                                                            type="button"
+                                                            class="missing-secondary-btn"
+                                                            onclick={requestDeleteShortLogs}
+                                                            disabled={deletingShortLogs || missingBatchActive || missingStarting}
+                                                          >
+                                                            <i class="fa-solid {deletingShortLogs ? 'fa-spinner fa-spin' : 'fa-trash-can'}"></i>
+                                                            {deletingShortLogs ? "Deleting…" : `Delete ${missingSnapshot.excludedMinFight} now`}
+                                                          </button>
+                                                        </div>
+                                                        {#if deleteShortLogsError}
+                                                          <span class="missing-delete-error">{deleteShortLogsError}</span>
+                                                        {/if}
+                                                      {/if}
+                                                    {:else}
                           <strong>No missed logs</strong>
                           <span>Every stable log in {missingSnapshot.folderName} is already in History or queued.</span>
                         {/if}
@@ -10359,8 +10495,39 @@ async function testWebhook(wh: any) {
                                                                   }}
                                                                 />
                                 <span>Check min-fight on upload</span>
-                              </label>
-                              {#if min_log_seconds <= 0}
+                                                              </label>
+                                                              <label class="missing-filter">
+                                                                <input
+                                                                                                  type="checkbox"
+                                                                                                  bind:checked={missingDeleteMinFight}
+                                                                                                  disabled={!missingExcludeMinFight || missingBatchActive || missingStarting || min_log_seconds <= 0}
+                                                                                                  onchange={() => {
+                                                                                                    if (!missingExcludeMinFight) missingDeleteMinFight = false;
+                                                                                                  }}
+                                                                                                />
+                                                                <span>Delete short logs instead of skipping</span>
+                                                              </label>
+                                                              {#if missingSnapshot.excludedMinFight > 0}
+                                                                                              <div class="missing-short-actions">
+                                                                                                <span>
+                                                                                                  <strong>{missingSnapshot.excludedMinFight}</strong> short log{missingSnapshot.excludedMinFight === 1 ? "" : "s"}
+                                                                                                  {missingDeleteMinFight ? "will be deleted from the folder when you Start." : "are hidden while min-fight check is on."}
+                                                                                                </span>
+                                                                                                <button
+                                                                                                  type="button"
+                                                                                                  class="missing-secondary-btn"
+                                                                                                  onclick={requestDeleteShortLogs}
+                                                                                                  disabled={deletingShortLogs || missingBatchActive || missingStarting}
+                                                                                                >
+                                                                                                  <i class="fa-solid {deletingShortLogs ? 'fa-spinner fa-spin' : 'fa-trash-can'}"></i>
+                                                                                                  {deletingShortLogs ? "Deleting…" : `Delete ${missingSnapshot.excludedMinFight} now`}
+                                                                                                </button>
+                                                                                              </div>
+                                                                                              {#if deleteShortLogsError}
+                                                                                                <span class="missing-delete-error">{deleteShortLogsError}</span>
+                                                                                              {/if}
+                                                                                            {/if}
+                                                                                            {#if min_log_seconds <= 0}
                                 <span class="missing-filter-hint">Set Min fight seconds in Settings to enable this.</span>
                               {/if}
                             </div>
@@ -10371,7 +10538,8 @@ async function testWebhook(wh: any) {
                                   <strong>{missingBatchUploading}</strong> uploading ·
                                   <strong>{missingBatchCompleted}</strong> completed ·
                                   <strong>{missingBatchFailed}</strong> failed ·
-                                                                    <strong>{missingBatchExcluded}</strong> excluded
+                                                                                                      <strong>{missingBatchExcluded}</strong> excluded ·
+                                                                                                      <strong>{missingBatchDeleted}</strong> deleted
                                 </span>
                                 {#if missingBatchActive}
                                                                   <span class="missing-batch-paused">
@@ -10453,20 +10621,14 @@ async function testWebhook(wh: any) {
 
         <div class="missing-modal-foot">
           <button
-            type="button"
-            class="missing-primary-btn"
-            onclick={startMissingUploads}
-            disabled={missingScanning || missingStarting || missingBatchActive || !missingSnapshot || missingSnapshot.readyCount === 0}
-                      >
-                        <i class="fa-solid {missingStarting ? 'fa-spinner fa-spin' : missingBatchPaused ? 'fa-pause' : 'fa-play'}"></i>
-                                                                        {missingBatchPaused
-                                                                          ? "Paused"
-                                                                          : missingBatchActive
-                                                                            ? "Uploading…"
-                                                                            : missingStarting
-                                                                              ? "Preparing…"
-                                                                              : "Start missing"}
-                                              </button>
+                      type="button"
+                      class="missing-primary-btn"
+                      onclick={requestStartMissingUploads}
+                      disabled={!missingCanStart}
+                                >
+                                  <i class="fa-solid {missingStarting ? 'fa-spinner fa-spin' : missingBatchPaused ? 'fa-pause' : 'fa-play'}"></i>
+                                                                                  {missingPrimaryLabel}
+                                                        </button>
                                   {#if uploadPaused}
                                     <button type="button" class="missing-secondary-btn" onclick={resumeMissingUploads}>
                                       <i class="fa-solid fa-play"></i> Resume uploads
@@ -10480,10 +10642,12 @@ async function testWebhook(wh: any) {
                                     {#if missingStarting}
                                                                           Checking the folder and applying filters…
                                                                         {:else if missingBatchPaused}
-                                                                          Uploads paused — press Resume uploads to continue.
-                                                                        {:else}
-                                                                          Start uses manual uploads (bypasses the minimum log-age wait). Pending logs stay in the queue drawer.
-                                                                        {/if}
+                                                                                                                                                  Uploads paused — press Resume uploads to continue.
+                                                                                                                                                {:else if missingDeleteMinFight && missingSnapshot && missingSnapshot.excludedMinFight > 0}
+                                                                                                                                                  Short logs under Min fight will be deleted from the folder when you Start; the rest uploads normally.
+                                                                                                                                                {:else}
+                                                                                                                                                  Start uses manual uploads (bypasses the minimum log-age wait). Pending logs stay in the queue drawer.
+                                                                                                                                                {/if}
                                   </span>
         </div>
       </div>
@@ -10716,9 +10880,27 @@ async function testWebhook(wh: any) {
           opacity: 0.5;
         }
         .missing-filter-hint {
-          font-size: 10px;
-          color: var(--text-muted, #7c7f8a);
-        }
+                  font-size: 10px;
+                  color: var(--text-muted, #7c7f8a);
+                }
+                .missing-short-actions {
+                  display: flex;
+                  align-items: center;
+                  gap: 10px;
+                  flex-wrap: wrap;
+                  margin: -2px 0 10px;
+                  font-size: 11px;
+                  color: var(--text-muted, #7c7f8a);
+                }
+                .missing-short-actions .missing-secondary-btn {
+                  min-height: 30px;
+                  padding: 6px 12px;
+                  font-size: 11px;
+                }
+                .missing-delete-error {
+                  color: #fca5a5;
+                  font-size: 11px;
+                }
 
         .missing-batch-summary {
           display: flex;
@@ -11018,10 +11200,11 @@ async function testWebhook(wh: any) {
           color: #fecaca;
           background: color-mix(in srgb, #ef4444 20%, transparent);
         }
-        .missing-status-excluded {
-          color: #cbd5e1;
-          background: color-mix(in srgb, #64748b 25%, transparent);
-        }
+        .missing-status-excluded,
+                .missing-status-deleted {
+                  color: #fecaca;
+                  background: color-mix(in srgb, #ef4444 22%, transparent);
+                }
         .missing-row-error {
           max-width: 240px;
           overflow: hidden;

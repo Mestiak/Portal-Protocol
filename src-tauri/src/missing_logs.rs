@@ -338,6 +338,7 @@ pub enum MissingBatchStatus {
     Failed,
     OnHold,
     Excluded,
+    Deleted,
 }
 
 #[allow(non_snake_case)]
@@ -359,6 +360,7 @@ pub struct MissingBatchItem {
 pub struct MissingStartOptions {
     pub exclude_convergences: bool,
     pub check_min_fight: bool,
+    pub delete_min_fight: bool,
 }
 
 fn now_ms() -> u64 {
@@ -517,6 +519,228 @@ pub fn clear_min_fight_skipped(app: &AppHandle, path: &str) -> Result<(), String
     save_min_fight_skipped(app, &filtered)
 }
 
+fn is_log_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()),
+        Some(ext) if ext == "evtc" || ext == "zevtc"
+    )
+}
+
+/// Delete one short log, but only if it is a regular `.evtc`/`.zevtc` file
+/// inside the configured log folder. Returns an error and leaves the file in
+/// place when any safety check fails.
+pub(crate) fn delete_short_log_file(path: &str, root: &str) -> Result<(), String> {
+    let file = Path::new(path);
+    let meta = fs::symlink_metadata(file)
+        .map_err(|e| format!("Could not inspect '{}': {e}", file.display()))?;
+    if !meta.file_type().is_file() {
+        return Err("Not a regular file (directory or symlink); left in place.".into());
+    }
+    if !is_log_file(file) {
+        return Err("Not a .evtc/.zevtc log file; left in place.".into());
+    }
+
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| format!("Could not resolve log folder '{}': {e}", root))?;
+    let canonical_file = fs::canonicalize(file)
+        .map_err(|e| format!("Could not resolve '{}': {e}", file.display()))?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err("File is outside the configured log folder; left in place.".into());
+    }
+
+    fs::remove_file(file).map_err(|e| format!("Could not delete '{}': {e}", file.display()))
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinFightDeleteItem {
+    pub path: String,
+    pub name: String,
+    pub deleted: bool,
+    pub kept: bool,
+    pub duration_sec: Option<f64>,
+    pub limit_sec: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinFightDeleteResult {
+    pub requested: usize,
+    pub deleted: u32,
+    pub kept: u32,
+    pub failed: u32,
+    pub items: Vec<MinFightDeleteItem>,
+}
+
+fn delete_min_fight_logs_sync(app: &AppHandle) -> Result<MinFightDeleteResult, String> {
+    let cfg = crate::config::load_config(app);
+    if cfg.logs_directory.trim().is_empty() {
+        return Err("No log folder is configured. Choose a log folder in Settings first.".into());
+    }
+    if cfg.min_log_seconds <= 0.0 {
+        return Err("Min fight seconds is 0; there are no short logs to delete.".into());
+    }
+
+    let root = cfg.logs_directory.clone();
+    let canonical_root = fs::canonicalize(&root)
+        .map_err(|e| format!("Could not resolve log folder '{}': {e}", root))?;
+    let history: HashSet<String> = crate::config::load_history(app)
+        .into_iter()
+        .map(|r| crate::config::normalize_path(&r.file_path))
+        .collect();
+    let feed: HashSet<String> = crate::config::load_feed(app)
+        .into_iter()
+        .map(|p| crate::config::normalize_path(&p))
+        .collect();
+    let mut sessions: HashSet<String> = HashSet::new();
+    for session in &cfg.sessions {
+        for log in &session.logs {
+            sessions.insert(crate::config::normalize_path(&log.file_path));
+        }
+        if let Some(subfolders) = &session.subfolders {
+            for subfolder in subfolders {
+                for log in &subfolder.logs {
+                    sessions.insert(crate::config::normalize_path(&log.file_path));
+                }
+            }
+        }
+    }
+
+    let markers = load_min_fight_skipped(app);
+    let requested = markers.len();
+    let mut items = Vec::with_capacity(requested);
+    for path in markers {
+        let name = Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        let mut item = MinFightDeleteItem {
+            path: path.clone(),
+            name,
+            deleted: false,
+            kept: false,
+            duration_sec: None,
+            limit_sec: Some(cfg.min_log_seconds),
+            error: None,
+        };
+
+        let normalized = crate::config::normalize_path(&path);
+        if history.contains(&normalized) || feed.contains(&normalized) || sessions.contains(&normalized) {
+            item.kept = true;
+            item.error = Some(
+                "Referenced by History, Feed, or a Folder/Session; not deleted.".to_string(),
+            );
+            items.push(item);
+            continue;
+        }
+
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = clear_min_fight_skipped(app, &path);
+                item.kept = true;
+                item.error = Some("File is already gone; marker cleared.".to_string());
+                items.push(item);
+                continue;
+            }
+            Err(e) => {
+                item.kept = true;
+                item.error = Some(format!("Could not inspect file: {e}"));
+                items.push(item);
+                continue;
+            }
+        };
+
+        if !meta.file_type().is_file() || !is_log_file(Path::new(&path)) {
+            item.kept = true;
+            item.error = Some("Not a regular .evtc/.zevtc file; left in place.".to_string());
+            items.push(item);
+            continue;
+        }
+
+        let canonical_file = match fs::canonicalize(&path) {
+            Ok(path) => path,
+            Err(e) => {
+                item.kept = true;
+                item.error = Some(format!("Could not resolve file: {e}"));
+                items.push(item);
+                continue;
+            }
+        };
+        if !canonical_file.starts_with(&canonical_root) {
+            item.kept = true;
+            item.error = Some("File is outside the configured log folder; left in place.".to_string());
+            items.push(item);
+            continue;
+        }
+
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                item.kept = true;
+                item.error = Some(format!("Could not read file: {e}"));
+                items.push(item);
+                continue;
+            }
+        };
+        let duration = crate::evtc_parser::parse_full_fight_duration(&bytes)
+            .or_else(|| crate::evtc_parser::parse_duration(&bytes));
+        let Some(duration) = duration else {
+            item.kept = true;
+            item.error = Some("Could not determine the fight duration; left in place.".to_string());
+            items.push(item);
+            continue;
+        };
+        item.duration_sec = Some(duration);
+
+        if duration <= 0.0 || duration >= cfg.min_log_seconds {
+            let _ = clear_min_fight_skipped(app, &path);
+            item.kept = true;
+            item.error = Some(if duration >= cfg.min_log_seconds {
+                "No longer short; marker cleared.".to_string()
+            } else {
+                "Invalid duration; marker kept.".to_string()
+            });
+            items.push(item);
+            continue;
+        }
+
+        match delete_short_log_file(&path, &root) {
+            Ok(()) => {
+                if let Err(e) = clear_min_fight_skipped(app, &path) {
+                    item.error = Some(format!("Deleted, but marker cleanup failed: {e}"));
+                }
+                item.deleted = true;
+            }
+            Err(e) => {
+                item.kept = true;
+                item.error = Some(format!("Could not delete: {e}"));
+            }
+        }
+        items.push(item);
+    }
+
+    let deleted = items.iter().filter(|i| i.deleted).count() as u32;
+    let kept = items.iter().filter(|i| i.kept && !i.deleted).count() as u32;
+    let failed = items.iter().filter(|i| !i.deleted && !i.kept).count() as u32;
+    Ok(MinFightDeleteResult {
+        requested,
+        deleted,
+        kept,
+        failed,
+        items,
+    })
+}
+
+#[tauri::command]
+pub async fn delete_min_fight_logs(app: AppHandle) -> Result<MinFightDeleteResult, String> {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || delete_min_fight_logs_sync(&app_handle))
+        .await
+        .map_err(|e| format!("Min-fight deletion failed: {e}"))?
+}
+
 #[allow(dead_code)]
 fn build_missing_batch(
     ready: Vec<MissingLogItem>,
@@ -578,7 +802,11 @@ async fn wait_for_queue_exit(path: &str, timeout: Duration) -> bool {
     }
 }
 
-async fn start_missing_batch(app: AppHandle, items: Vec<MissingBatchItem>) {
+async fn start_missing_batch(
+    app: AppHandle,
+    items: Vec<MissingBatchItem>,
+    delete_min_fight: bool,
+) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .build()
@@ -607,13 +835,14 @@ async fn start_missing_batch(app: AppHandle, items: Vec<MissingBatchItem>) {
         }
 
         let handle = crate::uploader::spawn_upload(
-            &app,
-            &client,
-            std::path::PathBuf::from(&item.path),
-            false, // missing batches must honor Min fight seconds
-            item.check_min_fight,
-        )
-        .await;
+                    &app,
+                    &client,
+                    std::path::PathBuf::from(&item.path),
+                    false, // missing batches must honor Min fight seconds
+                    item.check_min_fight,
+                    delete_min_fight,
+                )
+                .await;
         let _ = handle.await;
     }
 }
@@ -624,13 +853,15 @@ pub async fn start_missing_uploads(
     options: MissingStartOptions,
 ) -> Result<MissingStartResult, String> {
     let app_handle = app.clone();
-    let scan_app = app_handle.clone();
-    let scan_options = MissingScanOptions {
-        exclude_convergences: options.exclude_convergences,
-        // When the user disabled min-fight checking, logs skipped earlier are
-        // eligible again; otherwise keep them hidden so Start does not re-skip them.
-        include_min_fight_skipped: !options.check_min_fight,
-    };
+        let scan_app = app_handle.clone();
+        let effective_check_min_fight = options.check_min_fight || options.delete_min_fight;
+        let scan_options = MissingScanOptions {
+            exclude_convergences: options.exclude_convergences,
+            // When the user disabled min-fight checking, logs skipped earlier are
+            // eligible again. When deletion is requested, include the hidden short
+            // logs so this batch can remove them instead of skipping them.
+            include_min_fight_skipped: !effective_check_min_fight || options.delete_min_fight,
+        };
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
         scan_snapshot_for_app(&scan_app, 0, usize::MAX, scan_options)
     })
@@ -655,9 +886,9 @@ pub async fn start_missing_uploads(
             modifiedMs: item.modifiedMs,
             status: MissingBatchStatus::Queued,
             error: None,
-            check_min_fight: options.check_min_fight,
-        })
-        .collect();
+            check_min_fight: effective_check_min_fight,
+                    })
+                    .collect();
     let enqueued = items.len() as u32;
     let excluded_convergences = snapshot.excludedConvergences;
     let excluded_min_fight = snapshot.excludedMinFight;
@@ -666,7 +897,7 @@ pub async fn start_missing_uploads(
     if enqueued > 0 {
         let batch_items = items.clone();
         tauri::async_runtime::spawn(async move {
-            start_missing_batch(app_handle, batch_items).await;
+            start_missing_batch(app_handle, batch_items, options.delete_min_fight).await;
         });
     }
 
@@ -917,7 +1148,30 @@ mod tests {
     }
 
     #[test]
-    fn missing_root_is_an_error() {
+        fn delete_short_log_file_refuses_outside_and_non_logs() {
+            let root = temp_dir("delete-root");
+            let outside = temp_dir("delete-outside");
+            let inside = root.join("inside.zevtc");
+            write(&inside, "x");
+            let outside_log = outside.join("outside.zevtc");
+            write(&outside_log, "x");
+
+            assert!(delete_short_log_file(inside.to_str().unwrap(), root.to_str().unwrap()).is_ok());
+            assert!(!inside.exists());
+            assert!(delete_short_log_file(outside_log.to_str().unwrap(), root.to_str().unwrap()).is_err());
+            assert!(outside_log.exists());
+
+            let dir = root.join("folder");
+            fs::create_dir_all(&dir).unwrap();
+            assert!(delete_short_log_file(dir.to_str().unwrap(), root.to_str().unwrap()).is_err());
+            assert!(dir.exists());
+
+            let _ = fs::remove_dir_all(root);
+            let _ = fs::remove_dir_all(outside);
+        }
+
+        #[test]
+        fn missing_root_is_an_error() {
         let root = temp_dir("missing-root");
         let missing = root.join("does-not-exist");
         let history: HashSet<String> = HashSet::new();
@@ -955,10 +1209,12 @@ mod tests {
         let options = MissingStartOptions {
             exclude_convergences: true,
             check_min_fight: false,
-        };
+                        delete_min_fight: false,
+                    };
         let json = serde_json::to_value(&options).unwrap();
         assert_eq!(json["excludeConvergences"], true);
         assert_eq!(json["checkMinFight"], false);
+        assert_eq!(json["deleteMinFight"], false);
     }
 
     #[test]
@@ -1008,8 +1264,9 @@ mod tests {
         ];
         let options = MissingStartOptions {
             exclude_convergences: false,
-            check_min_fight: true,
-        };
+                        check_min_fight: true,
+                        delete_min_fight: false,
+                    };
         let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options);
         assert_eq!(excluded_conv, 0);
         assert_eq!(excluded_min, 0);
@@ -1066,7 +1323,8 @@ mod tests {
         let options = MissingStartOptions {
             exclude_convergences: true,
             check_min_fight: false,
-        };
+                        delete_min_fight: false,
+                    };
         let (items, excluded_conv, excluded_min) = build_missing_batch(ready, &options);
         assert_eq!(excluded_conv, 1);
         assert_eq!(excluded_min, 0);

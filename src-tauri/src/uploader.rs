@@ -2840,12 +2840,12 @@ pub async fn start_upload_loop(
             // Auto (watcher) path — subject to the min-time skip.
             maybe_path = rx.recv() => {
                 let path = match maybe_path { Some(p) => p, None => break };
-                spawn_upload(&app, &client, path, false, true).await;
+                spawn_upload(&app, &client, path, false, true, false).await;
                             }
                             // Manual path — never auto-skipped.
                             maybe_path = manual_rx.recv() => {
                                 let path = match maybe_path { Some(p) => p, None => continue };
-                                spawn_upload(&app, &client, path, true, false).await;
+                                spawn_upload(&app, &client, path, true, false, false).await;
             }
         }
     }
@@ -2860,6 +2860,7 @@ pub(crate) async fn spawn_upload(
     path: PathBuf,
     manual: bool,
     check_min_fight: bool,
+    delete_min_fight: bool,
 ) -> tauri::async_runtime::JoinHandle<()> {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
@@ -2958,7 +2959,7 @@ pub(crate) async fn spawn_upload(
                 emit_queue(&emit_handle);
                 return tauri::async_runtime::spawn(async move {
                                     let _permit = permit;
-                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight, delete_min_fight).await;
                                     finish_queue(&fp_key, &emit_handle, outcome);
                                 });
                             } else {
@@ -2969,7 +2970,7 @@ pub(crate) async fn spawn_upload(
                                 });
                                 emit_queue(&emit_handle);
                                 return tauri::async_runtime::spawn(async move {
-                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight).await;
+                                    let outcome = upload_file(app_clone, client_ref, path, manual, check_min_fight, delete_min_fight).await;
                                     finish_queue(&fp_key, &emit_handle, outcome);
                                 });
                             }
@@ -3276,6 +3277,7 @@ async fn upload_file(
     path: PathBuf,
     manual: bool,
     check_min_fight: bool,
+    delete_min_fight: bool,
 ) -> UploadOutcome {
     let file_path = path.to_string_lossy().to_string();
     let file_name = path
@@ -3316,13 +3318,55 @@ async fn upload_file(
     }
 
     // 1. Wait for stability first, so the file has been fully written by ArcDPS.
-        wait_for_file_stability(&path).await;
+    wait_for_file_stability(&path).await;
 
-        // 1b. In-flight min-fight check: read only the header/first-last events.
+    // 1b. In-flight min-fight check: read only the header/first-last events.
         //     If the log is too short, skip it before reading/uploading the body.
-        if check_min_fight && !manual && cfg.min_log_seconds > 0.0 {
+        //     With deletion enabled the file is removed from the log folder and
+        //     the marker is cleared so a re-scan will not show it again.
+        if (check_min_fight || delete_min_fight) && !manual && cfg.min_log_seconds > 0.0 {
             if let Some(duration) = evtc_parser::parse_duration_file(&path) {
                 if is_min_fight_duration(Some(duration), cfg.min_log_seconds) {
+                    if delete_min_fight {
+                        if let Err(e) = crate::missing_logs::delete_short_log_file(
+                            &file_path,
+                            &cfg.logs_directory,
+                        ) {
+                            let _ = app.emit(
+                                "upload-status",
+                                serde_json::json!({
+                                    "file_name": file_name,
+                                    "file_path": file_path,
+                                    "status": "Failed",
+                                    "stage": "Failed",
+                                    "success": false,
+                                    "duration": duration,
+                                    "error_msg": e,
+                                }),
+                            );
+                            queue_mark_failed(&file_path, &app);
+                            return UploadOutcome::Failed;
+                        }
+                        let _ = crate::missing_logs::clear_min_fight_skipped(&app, &file_path);
+                        let _ = app.emit(
+                            "upload-status",
+                            serde_json::json!({
+                                "file_name": file_name,
+                                "file_path": file_path,
+                                "status": "Deleted",
+                                "stage": "Deleted",
+                                "success": false,
+                                "duration": duration,
+                                "error_msg": format!(
+                                    "Deleted: min fight {:.1}s (limit {:.0}s)",
+                                    duration, cfg.min_log_seconds
+                                ),
+                            }),
+                        );
+                        queue_mark_skipped(&file_path, &app);
+                        return UploadOutcome::Skipped;
+                    }
+
                     let _ = crate::missing_logs::mark_min_fight_skipped(&app, &file_path);
                     let _ = app.emit(
                         "upload-status",
@@ -3345,7 +3389,7 @@ async fn upload_file(
             }
         }
 
-        // 2. Read file bytes
+    // 2. Read file bytes
     let mut file_bytes_opt: Option<Vec<u8>> = None;
     for _ in 0..5 {
         match read_file_shared(&path) {
