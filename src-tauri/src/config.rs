@@ -207,7 +207,9 @@ pub struct SquadPlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
     pub logs_directory: String,
+    #[serde(default)]
     pub dps_report_token: String,
     /// Legacy single webhook URL (kept for backward-compatible loading only).
     /// New UI writes to `discord_webhooks`; this is migrated into that list on load.
@@ -216,10 +218,15 @@ pub struct AppConfig {
     /// All configured Discord webhooks. Each posts (independently) on upload.
     #[serde(default)]
     pub discord_webhooks: Vec<DiscordWebhook>,
+    #[serde(default)]
     pub auto_upload: bool,
+    #[serde(default)]
     pub autostart: bool,
+    #[serde(default)]
     pub sound_notifications: bool,
+    #[serde(default)]
     pub desktop_notifications: bool,
+    #[serde(default)]
     pub sessions: Vec<SavedSession>,
     #[serde(default)]
     pub wingman_enabled: bool,
@@ -529,17 +536,260 @@ pub fn get_config_dir(app: &AppHandle) -> PathBuf {
     dir
 }
 
-/// Load AppConfig from disk. Returns defaults if the file is missing or corrupt — never overwrites disk on parse failure.
-pub fn load_config(app: &AppHandle) -> AppConfig {
-    let path = get_config_path(app);
-    let parsed = if path.exists() {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|content| serde_json::from_str::<AppConfig>(&content).ok())
+/// Config keys that are plain settings. Folder mirrors (`sessions`,
+/// `squad_plans`) are intentionally excluded: SQL/DB is authoritative for them,
+/// and older config.json copies may be stale.
+const SETTING_CONFIG_KEYS: &[&str] = &[
+    "logs_directory",
+    "dps_report_token",
+    "discord_webhook",
+    "discord_webhooks",
+    "auto_upload",
+    "autostart",
+    "sound_notifications",
+    "desktop_notifications",
+    "wingman_enabled",
+    "wingman_account",
+    "wingman_accounts",
+    "vloxx_lcm_repair_done",
+    "mode_backfill_defaults_done",
+    "mode_backfill_ei_done",
+    "wvw_enabled",
+    "max_concurrent_uploads",
+    "upload_paused",
+    "watch_stability_delay_ms",
+    "watch_poll_interval_ms",
+    "max_upload_retries",
+    "min_log_seconds",
+    "log_cache_max_files",
+    "html_cache_max_files",
+    "reduce_motion",
+    "hide_on_startup",
+    "accent",
+    "use_backup_dps",
+    "compact_mode",
+    "app_font",
+    "app_sidebar_open",
+    "gw2_accounts",
+];
+
+fn parse_config_object(text: &str) -> Option<serde_json::Value> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    if value.is_object() {
+        Some(value)
     } else {
         None
+    }
+}
+
+fn read_config_object(path: &Path) -> Option<serde_json::Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| parse_config_object(&text))
+}
+
+/// Config.json backups in newest-first order. Includes the timestamped .bak /
+/// .pre files and the .tmp files left by atomic writes, so recovery can use
+/// either. The active config is excluded.
+fn list_config_backups(app: &AppHandle, active: &Path) -> Vec<PathBuf> {
+    let dir = get_config_dir(app);
+    let mut paths = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == active {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if (name.starts_with("config.json") || name.starts_with("config.tmp."))
+                && !name.contains(".corrupt.")
+                && path.is_file()
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort_by(|a, b| {
+        let a_time = fs::metadata(a).and_then(|m| m.modified()).ok();
+        let b_time = fs::metadata(b).and_then(|m| m.modified()).ok();
+        match (a_time, b_time) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => std::cmp::Ordering::Equal,
+        }
+    });
+    paths.reverse();
+    paths
+}
+
+fn config_has_useful_settings(value: &serde_json::Value) -> bool {
+    let has_logs = value
+        .get("logs_directory")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_logs {
+        return false;
+    }
+    let has_token = value
+        .get("dps_report_token")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_sessions = value
+        .get("sessions")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let has_squads = value
+        .get("squad_plans")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    has_token || has_sessions || has_squads
+}
+
+/// Pick the newest backup that has a real log directory plus at least one
+/// other meaningful setting. Falls back to the newest backup with a log
+/// directory if no backup has a token/folder list.
+fn choose_recovery_backup(
+    candidates: &[PathBuf],
+) -> Option<(PathBuf, serde_json::Map<String, serde_json::Value>)> {
+    let mut fallback: Option<(PathBuf, serde_json::Map<String, serde_json::Value>)> = None;
+    for path in candidates {
+        let Some(value) = read_config_object(path) else {
+            continue;
+        };
+        if config_has_useful_settings(&value) {
+            return Some((path.clone(), value.as_object().cloned().unwrap_or_default()));
+        }
+        if fallback.is_none() && value.get("logs_directory").is_some() {
+            fallback = Some((path.clone(), value.as_object().cloned().unwrap_or_default()));
+        }
+    }
+    fallback
+}
+
+fn missing_setting_keys(map: &serde_json::Map<String, serde_json::Value>) -> Vec<&'static str> {
+    SETTING_CONFIG_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !map.contains_key(*key))
+        .collect()
+}
+
+/// Add only top-level settings that are absent from the active config.
+/// Existing values always win; folder mirrors are never filled from old copies.
+fn fill_missing_settings(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    backups: &[serde_json::Value],
+) {
+    for key in SETTING_CONFIG_KEYS {
+        if base.contains_key(*key) {
+            continue;
+        }
+        for value in backups {
+            if let Some(found) = value.get(*key) {
+                base.insert((*key).to_string(), found.clone());
+                break;
+            }
+        }
+    }
+}
+
+/// Load AppConfig from disk, repair an unreadable/partial config from the
+/// newest useful backup, and fill any settings missing from the active file.
+/// Existing values always win. Never writes defaults over an unreadable file.
+/// Returns defaults only when there is no readable config and no usable backup.
+fn recover_config_value(
+    app: &AppHandle,
+    path: &Path,
+    active_text: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(text) = active_text {
+        if let Some(value) = parse_config_object(text) {
+            return value.as_object().cloned().unwrap_or_default();
+        }
+    }
+
+    let candidates = list_config_backups(app, path);
+    let Some((backup_path, backup_value)) = choose_recovery_backup(&candidates) else {
+        if active_text.is_some() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let corrupt = path.with_extension(format!("corrupt.{stamp}"));
+            if let Err(e) = fs::copy(path, &corrupt) {
+                eprintln!("[config] Could not back up unreadable config.json: {e}");
+            }
+        }
+        eprintln!("[config] No readable config.json or backup; using defaults");
+        return serde_json::Map::new();
     };
-    let mut config = parsed.unwrap_or_default();
+
+    if active_text.is_some() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let corrupt = path.with_extension(format!("corrupt.{stamp}"));
+        if let Err(e) = fs::copy(path, &corrupt) {
+            eprintln!("[config] Could not back up unreadable config.json: {e}");
+        }
+    }
+
+    let mut merged = backup_value;
+    let backup_values: Vec<serde_json::Value> = candidates
+        .iter()
+        .filter_map(|candidate| read_config_object(candidate))
+        .collect();
+    fill_missing_settings(&mut merged, &backup_values);
+    let mut merged_value = serde_json::Value::Object(merged);
+    strip_legacy_config_mirrors(&mut merged_value);
+    let json = serde_json::to_string_pretty(&merged_value)
+        .unwrap_or_else(|_| "{}".to_string());
+    if let Err(e) = write_atomic(path, json.as_bytes()) {
+        eprintln!(
+            "[config] Recovered in memory but could not write repaired config.json: {e}"
+        );
+    } else {
+        eprintln!(
+            "[config] Recovered unreadable config.json from {}",
+            backup_path.display()
+        );
+    }
+    merged_value.as_object().cloned().unwrap_or_default()
+}
+
+/// Load AppConfig from disk, repair an unreadable/partial config from the
+/// newest useful backup, and fill any settings missing from the active file.
+/// Existing values always win. Never writes defaults over an unreadable file.
+/// Returns defaults only when there is no readable config and no usable backup.
+pub fn load_config(app: &AppHandle) -> AppConfig {
+    let path = get_config_path(app);
+    let active_text = fs::read_to_string(&path).ok();
+    let mut config_value = recover_config_value(app, &path, active_text.as_deref());
+
+    // For a readable active config, fill only genuinely missing settings from
+    // the newest backup that has each key. This repairs configs written by an
+    // older build without overwriting anything the user changed. Skip backup
+    // parsing entirely when the active file already has every setting.
+    if !missing_setting_keys(&config_value).is_empty() {
+        let backups: Vec<serde_json::Value> = list_config_backups(app, &path)
+            .iter()
+            .filter_map(|candidate| read_config_object(candidate))
+            .collect();
+        fill_missing_settings(&mut config_value, &backups);
+    }
+
+    let mut config: AppConfig =
+        match serde_json::from_value(serde_json::Value::Object(config_value)) {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("[config] Failed to deserialize merged config.json: {e}; using defaults");
+                AppConfig::default()
+            }
+        };
 
     // Once the shelf backfill has committed, SQL is authoritative for Folders.
     // Keep every other setting from config.json and replace only the folder mirror.
@@ -959,6 +1209,51 @@ mod tests {
         assert!(value.get("squad_plans").is_none());
         assert_eq!(value["auto_upload"], false);
         assert_eq!(value["accent"], "#123456");
+    }
+
+    #[test]
+    fn partial_config_without_folder_mirrors_deserializes() {
+        let config: AppConfig = serde_json::from_str(
+            r#"{
+                "logs_directory": "D:\\ArcLogs\\arcdps.cbtlogs",
+                "dps_report_token": "token",
+                "auto_upload": true
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.logs_directory, "D:\\ArcLogs\\arcdps.cbtlogs");
+        assert_eq!(config.dps_report_token, "token");
+        assert!(config.sessions.is_empty());
+        assert!(config.squad_plans.is_empty());
+        assert!(config.discord_webhooks.is_empty());
+    }
+
+    #[test]
+    fn fill_missing_settings_keeps_active_values_and_skips_folder_mirrors() {
+        let mut base = serde_json::Map::new();
+        base.insert(
+            "logs_directory".to_string(),
+            serde_json::json!("D:\\ArcLogs\\arcdps.cbtlogs"),
+        );
+        base.insert("app_font".to_string(), serde_json::json!("dm-sans"));
+
+        let older = serde_json::json!({
+            "logs_directory": "C:\\OldLogs",
+            "app_font": "outfit",
+            "accent": "#ffffff",
+            "sessions": [{"id": "old-folder"}]
+        });
+
+        fill_missing_settings(&mut base, &[older]);
+
+        assert_eq!(
+            base["logs_directory"],
+            "D:\\ArcLogs\\arcdps.cbtlogs"
+        );
+        assert_eq!(base["app_font"], "dm-sans");
+        assert_eq!(base["accent"], "#ffffff");
+        assert!(base.get("sessions").is_none());
     }
 
     fn test_session(name: &str) -> crate::config::SavedSession {
