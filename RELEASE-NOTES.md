@@ -2,8 +2,8 @@
 
 ## 👥 Who this update is for
 
-- **Already on 0.9.0:** the Missing Logs scanner, sequential batch uploads, and Min fight skips are already in your app. The new thing in 0.9.1 is the option to **delete** short logs instead of skipping them, plus the **Delete N now** button.
-- **Updating from 0.8.9 to 0.9.1:** the Missing Logs scanner/batch, Min fight skips, and the delete option are all new in 0.9.1. You'll also get the one-time data organization, independent Upload Feed cards, clearer delete actions, broader export/import, and faster History/settings saves.
+- **Already on 0.9.0:** the Missing Logs scanner, sequential batch uploads, and Min fight skips are already in your app. The new thing in 0.9.1 is the option to **delete** short logs instead of skipping them, plus the **Delete N now** button, and a new **Sound** card with four built-in sounds, volume, and optional custom MP3/WAV.
+- **Updating from 0.8.9 to 0.9.1:** the Missing Logs scanner/batch, Min fight skips, and the delete option are all new in 0.9.1. You'll also get the one-time data organization, independent Upload Feed cards, clearer delete actions, broader export/import, faster History/settings saves, and the new Sound card.
 - **Either way:** the first launch migrates your existing folders, Upload Feed order, deleted-path list, and min-fight skips into the new storage once. Your existing logs, folders, and feed should be unchanged. Old JSON files are left in place as a rollback copy; if anything looks missing or duplicated, restore that backup or contact me before deleting anything.
 
 Deleting is opt-in. Opening the app, scanning, or starting a missing-log batch with the delete option unchecked does not delete anything.
@@ -18,6 +18,19 @@ If `config.json` is missing, incomplete, or unreadable, the app now repairs it i
 - If there is no readable config and no usable backup, it uses defaults in memory and leaves the bad file in place rather than overwriting it.
 
 This fixes the confusing case where the logs folder was set correctly in `config.json` but Settings showed the default/OneDrive path because the config had failed to load.
+
+## 🔊 Sounds
+
+A new **Sound** card in Settings controls the short sound played when a log finishes uploading.
+
+- **Four built-in sounds** — Classic Chime (the default), Soft Bell, Rising Two-Note, and Success Arpeggio. Choose one from the built-in sound dropdown.
+- **Volume** — a 0–100 slider (default 70). 0 is silent; the same volume is used for the preview and uploads.
+- **Test / Stop** — Play previews the selected built-in or custom sound even when upload sounds are turned off. Stop silences the preview. If volume is 0, Play asks you to raise it.
+- **Custom sound** — Import an MP3 or WAV file. Files must be 5 MB or smaller and 10 seconds or shorter. The app copies the file into its own `sounds/` folder and shows the filename. Use **Replace custom sound** to change it; **Remove** deletes it after an inline confirmation.
+- **Fallback** — If the custom file is missing or cannot be decoded at upload time, the app falls back to the selected built-in sound instead of staying silent. The preview shows an error if the custom file cannot be loaded.
+- **Cooldown** — Logs that finish within 250 ms of each other only play one sound, so a batch does not rapid-fire.
+- Uploads only play on successful completion; failed and On Hold uploads stay silent. Desktop notifications are independent.
+- Custom sounds are stored locally and are not included in Settings export/import. If you move to another PC, re-import your custom file there; the app falls back to the built-in until then.
 
 ## 🎨 Manage Logs: Category browser and clearer feedback
 

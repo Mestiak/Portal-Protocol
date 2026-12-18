@@ -1302,8 +1302,8 @@
                   {
                     category: "👥 Who this update is for",
                     items: [
-                      { title: "Already on 0.9.0", desc: "The Missing Logs scanner, sequential batch uploads, and Min fight skips are already in your app. The new thing in 0.9.1 is the option to delete short logs instead of skipping them, plus the Delete N now button." },
-                      { title: "Updating from 0.8.9", desc: "The Missing Logs scanner/batch, Min fight skips, and the delete option are all new in 0.9.1. You'll also get one-time data organization, independent Upload Feed cards, clearer delete actions, broader export/import, and faster History/settings saves." },
+                      { title: "Already on 0.9.0", desc: "The Missing Logs scanner, sequential batch uploads, and Min fight skips are already in your app. The new thing in 0.9.1 is the option to delete short logs instead of skipping them, plus the Delete N now button, and a new Sound card with four built-in sounds, volume, and optional custom MP3/WAV." },
+                                            { title: "Updating from 0.8.9", desc: "The Missing Logs scanner/batch, Min fight skips, and the delete option are all new in 0.9.1. You'll also get one-time data organization, independent Upload Feed cards, clearer delete actions, broader export/import, faster History/settings saves, and the new Sound card." },
                       { title: "Either way", desc: "The first launch migrates folders, Upload Feed order, deleted-path list, and min-fight skips once. Existing logs, folders, and feed should be unchanged; old JSON files remain as rollback copies. Deleting is opt-in: opening the app or scanning with the delete option unchecked does not delete anything." }
                     ]
                   },
@@ -1339,12 +1339,20 @@
                     ]
                   },
                   {
+                    category: "🔊 Sounds",
+                    items: [
+                      { title: "Built-in sounds and volume", desc: "Four built-in upload sounds (Classic Chime default, Soft Bell, Rising Two-Note, Success Arpeggio) with a 0-100 volume slider (default 70). Preview and uploads use the same volume." },
+                      { title: "Test/Stop and custom sound", desc: "Test/Stop previews the selected sound even when upload sounds are off. Import an MP3/WAV custom sound (5 MB max, 10 seconds max); it is copied into the app config sounds folder and shown by filename, with Replace and Remove." },
+                      { title: "Cooldown, fallback, and scope", desc: "Logs finishing within 250 ms share one sound. If a custom file is missing or cannot be decoded, the app falls back to the selected built-in. Uploads play only on successful completion; failed and On Hold uploads stay silent. Custom audio is local-only and not included in Settings export/import." }
+                    ]
+                  },
+                  {
                     category: "🐞 Fixes",
                     items: [
                       { title: "Multi-phase duration (e.max(e) → e.max(t))", desc: "A bug in the full-scan duration calculation used the current end value instead of the latest one. A 91-second log could be measured as about 10 seconds, so valid long logs could be skipped by Min fight. The app now uses the final combat-end marker and seeks to the start of the file before the full scan. New uploads and missed-log scans use the fixed calculation; the regression test covers a 91s first end marker followed by a 100s later marker." },
                       { title: "Min-fight checks", desc: "Min-fight checks use the full log parse, so valid logs are less likely to be skipped as too short. Short logs are recorded with the measured duration and limit." },
-                                                    { title: "Unreadable failed logs", desc: "The History Delete Unparseable Failed Logs button now includes logs that could not be read because they were locked, empty, or permission denied. If the file is still locked, the History entry is kept and the cleanup reports the error instead of deleting it." },
-                                                    { title: "Feed and queue polish", desc: "The Feed shows a clear Missing from History panel when needed, filter changes apply reliably, and the upload queue shows the actual skip reason such as Min fight: 7.0s (limit 10s)." }
+                      { title: "Unreadable failed logs", desc: "The History Delete Unparseable Failed Logs button now includes logs that could not be read because they were locked, empty, or permission denied. If the file is still locked, the History entry is kept and the cleanup reports the error instead of deleting it." },
+                      { title: "Feed and queue polish", desc: "The Feed shows a clear Missing from History panel when needed, filter changes apply reliably, and the upload queue shows the actual skip reason such as Min fight: 7.0s (limit 10s)." }
                     ]
                   },
                   {
