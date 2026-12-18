@@ -12,6 +12,7 @@ mod external;
 mod history_filter;
 mod history_repo;
 mod missing_logs;
+mod sound_import;
 mod ei_ids;
 mod ei_runner;
 mod evtc_parser;
@@ -1657,7 +1658,10 @@ pub fn run() {
             update_log_status,
             save_error_report,
             pick_log_files,
-            check_dps_report_status,
+                        sound_import::pick_custom_sound,
+                        sound_import::read_custom_sound,
+                        sound_import::delete_custom_sound,
+                        check_dps_report_status,
             check_backup_dps_status,
             check_wingman_status,
             sweep_dps_processing,

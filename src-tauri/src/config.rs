@@ -223,9 +223,15 @@ pub struct AppConfig {
     #[serde(default)]
     pub autostart: bool,
     #[serde(default)]
-    pub sound_notifications: bool,
-    #[serde(default)]
-    pub desktop_notifications: bool,
+        pub sound_notifications: bool,
+        #[serde(default = "default_upload_sound_id")]
+        pub upload_sound_id: String,
+        #[serde(default = "default_upload_sound_volume")]
+        pub upload_sound_volume: u8,
+        #[serde(default)]
+        pub upload_custom_sound_path: Option<String>,
+        #[serde(default)]
+        pub desktop_notifications: bool,
     #[serde(default)]
     pub sessions: Vec<SavedSession>,
     #[serde(default)]
@@ -316,6 +322,14 @@ pub struct AppConfig {
 
 fn default_app_font() -> String {
     "outfit".to_string()
+}
+
+fn default_upload_sound_id() -> String {
+    "chime".to_string()
+}
+
+fn default_upload_sound_volume() -> u8 {
+    70
 }
 
 /// Default log-cache retention (matches the old hard-coded cap).
@@ -482,9 +496,12 @@ impl Default for AppConfig {
             discord_webhook: String::new(),
             discord_webhooks: Vec::new(),
             auto_upload: true,
-            autostart: false,
-            sound_notifications: true,
-            desktop_notifications: true,
+                        autostart: false,
+                        sound_notifications: true,
+                        upload_sound_id: default_upload_sound_id(),
+                        upload_sound_volume: default_upload_sound_volume(),
+                        upload_custom_sound_path: None,
+                        desktop_notifications: true,
             sessions: Vec::new(),
             wingman_enabled: false,
             wingman_account: String::new(),
@@ -547,7 +564,10 @@ const SETTING_CONFIG_KEYS: &[&str] = &[
     "auto_upload",
     "autostart",
     "sound_notifications",
-    "desktop_notifications",
+        "upload_sound_id",
+        "upload_sound_volume",
+        "upload_custom_sound_path",
+        "desktop_notifications",
     "wingman_enabled",
     "wingman_account",
     "wingman_accounts",

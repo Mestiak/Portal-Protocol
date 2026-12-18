@@ -28,6 +28,7 @@
     } from "../lib/manageLogsCategory";
   import { PROFESSIONS, ELITE_SPEC_ICONS, SPEC_CORE, PROFESSION_GROUPS } from "../lib/professionData";
   import { APP_FONTS, DEFAULT_FONT_ID, fontStack, ensureGoogleFontsLink } from "../lib/fonts";
+  import { soundEngine, type SoundId, type SoundSettings } from "../lib/soundEngine";
   import type { FormatterContext } from "../lib/logFormatter";
   import "../app.css";
 
@@ -2500,9 +2501,38 @@
     function handleFilterChange() {
       filters = { ...filters };
     }
-  let sound_notifications = $state(true);
-  let desktop_notifications = $state(true);
-  let prefersReducedMotion = $state(false);
+    let sound_notifications = $state(true);
+    let sound_id = $state<SoundId>("chime");
+    let sound_volume = $state(70);
+    let custom_sound_path = $state<string | null>(null);
+    let confirm_remove_custom = $state(false);
+    let sound_message = $state("");
+    let desktop_notifications = $state(true);
+    let prefersReducedMotion = $state(false);
+
+    function custom_sound_name(): string {
+      return custom_sound_path?.split(/[\\/]/).pop() ?? "";
+    }
+
+    function sound_settings(): SoundSettings {
+      return {
+        enabled: sound_notifications,
+        soundId: sound_id,
+        volume: Math.max(0, Math.min(100, Math.round(sound_volume))),
+        customSoundPath: custom_sound_path,
+      };
+    }
+
+    const SOUND_IDS: SoundId[] = ["chime", "soft_bell", "rising_two_note", "success_arpeggio"];
+
+    function normalize_sound_id(value: string | undefined | null): SoundId {
+      return SOUND_IDS.includes(value as SoundId) ? (value as SoundId) : "chime";
+    }
+
+    function normalize_custom_path(value: string | undefined | null): string | null {
+      const name = value?.split(/[\\/]/).pop();
+      return name ? name : null;
+    }
   onMount(() => {
       prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     });
@@ -5951,7 +5981,7 @@ let groupedFeed = $derived.by(() => {
           }
         }
         if (r.status === "Completed" && !wasCompleted) {
-                  playSuccessSound();
+                  void soundEngine.playUpload(sound_settings());
                   showDesktopNotification(r);
                 }
               });
@@ -6141,43 +6171,70 @@ let groupedFeed = $derived.by(() => {
     }
   }
 
-  // A single shared AudioContext for the app lifetime. Creating a new one per
-  // upload leaks contexts (browsers cap them ~6) and eventually silences the chime.
-  let audioCtx: AudioContext | null = null;
+  async function test_sound(): Promise<void> {
+    sound_message = "";
+    const result = await soundEngine.playPreview(sound_settings());
+    if (!result.ok) {
+      sound_message = result.error ?? "The selected sound could not be played.";
+    }
+  }
 
-  function playSuccessSound() {
-    if (!sound_notifications) return;
+  function stop_sound(): void {
+    soundEngine.stop();
+    sound_message = "";
+  }
+
+  async function import_custom_sound(): Promise<void> {
+    sound_message = "";
+    confirm_remove_custom = false;
+    const previous = custom_sound_path;
     try {
-      const AC = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AC) return;
-      if (!audioCtx || audioCtx.state === "closed") audioCtx = new AC();
-      const ctx = audioCtx;
-      if (ctx.state === "suspended") void ctx.resume();
-      
-      const playNote = (freq: number, start: number, duration: number) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        
-        osc.type = "sine"; 
-        osc.frequency.setValueAtTime(freq, start);
-        osc.frequency.exponentialRampToValueAtTime(freq * 1.3, start + duration);
-        
-        gain.gain.setValueAtTime(0.12, start);
-        gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
-        
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        
-        osc.start(start);
-        osc.stop(start + duration);
-      };
-      
-      const now = ctx.currentTime;
-      playNote(523.25, now, 0.15); // C5
-      playNote(659.25, now + 0.08, 0.20); // E5
-      playNote(783.99, now + 0.15, 0.28); // G5
+      const info = await invoke<{ fileName: string; sizeBytes: number }>("pick_custom_sound");
+      custom_sound_path = info.fileName;
+      await persistConfig();
+
+      const result = await soundEngine.playPreview(sound_settings());
+      if (!result.ok) {
+        custom_sound_path = previous;
+        await persistConfig();
+        try {
+          await invoke("delete_custom_sound", { fileName: info.fileName });
+        } catch {
+          // The setting was reverted; a leftover file is harmless.
+        }
+        sound_message = result.error ?? "That file could not be used as a sound.";
+        return;
+      }
+
+      if (previous && previous !== info.fileName) {
+        try {
+          await invoke("delete_custom_sound", { fileName: previous });
+        } catch {
+          // The new sound is active; an old orphan will not be used.
+        }
+      }
+      sound_message = `Custom sound imported: ${info.fileName}`;
     } catch (e) {
-      console.error("Failed to play sound:", e);
+      sound_message = `Could not import the custom sound: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+
+  async function remove_custom_sound(): Promise<void> {
+    if (!custom_sound_path) return;
+    if (!confirm_remove_custom) {
+      confirm_remove_custom = true;
+      sound_message = "Click Yes, remove to delete the custom sound.";
+      return;
+    }
+    confirm_remove_custom = false;
+    const fileName = custom_sound_path;
+    custom_sound_path = null;
+    await persistConfig();
+    try {
+      await invoke("delete_custom_sound", { fileName });
+      sound_message = "Custom sound removed.";
+    } catch (e) {
+      sound_message = `Custom sound removed from settings, but the file could not be deleted: ${e instanceof Error ? e.message : String(e)}`;
     }
   }
 
@@ -6368,6 +6425,9 @@ let groupedFeed = $derived.by(() => {
           auto_upload,
           autostart,
           sound_notifications,
+          upload_sound_id: sound_id,
+          upload_sound_volume: sound_volume,
+          upload_custom_sound_path: custom_sound_path,
           desktop_notifications,
           wingman_enabled,
           wingman_account: wingman_accounts.length ? wingman_accounts[0] : wingman_account,
@@ -6736,7 +6796,12 @@ async function testWebhook(wh: any) {
       auto_upload = config.auto_upload;
       autostart = config.autostart;
       sound_notifications = config.sound_notifications ?? true;
-      desktop_notifications = config.desktop_notifications ?? true;
+            sound_id = normalize_sound_id(config.upload_sound_id);
+            sound_volume = Number.isFinite(Number(config.upload_sound_volume))
+              ? Math.max(0, Math.min(100, Math.round(Number(config.upload_sound_volume))))
+              : 70;
+            custom_sound_path = normalize_custom_path(config.upload_custom_sound_path);
+            desktop_notifications = config.desktop_notifications ?? true;
       wingman_enabled = config.wingman_enabled ?? false;
       if (!wingman_enabled) { wingmanQueue = []; wingmanQueueRunning = false; wingmanDrawerOpen = false; }
       wingman_account = config.wingman_account ?? "";
@@ -6804,7 +6869,8 @@ async function testWebhook(wh: any) {
   $effect(() => {
     // touch every persisted setting so the effect re-runs on any change.
     logs_directory; dps_report_token; discord_webhook;
-    auto_upload; autostart; sound_notifications; desktop_notifications;
+    auto_upload; autostart; sound_notifications; sound_id; sound_volume;
+    custom_sound_path; desktop_notifications;
     wingman_enabled; wingman_account; use_backup_dps; max_concurrent_uploads;
     watch_stability_delay_ms; watch_poll_interval_ms; max_upload_retries; min_log_seconds;
     reduce_motion; hide_on_startup; wvw_enabled; accent; compact_mode;
@@ -6838,6 +6904,9 @@ async function testWebhook(wh: any) {
           auto_upload,
           autostart,
           sound_notifications,
+          upload_sound_id: sound_id,
+          upload_sound_volume: sound_volume,
+          upload_custom_sound_path: custom_sound_path,
           desktop_notifications,
           sessions: $state.snapshot(sessions),
           wingman_enabled,
@@ -9349,10 +9418,6 @@ async function testWebhook(wh: any) {
               <label for="autostart">Start App Automatically on Windows Boot</label>
             </div>
             <div class="form-checkbox">
-              <input id="sound-notif" type="checkbox" bind:checked={sound_notifications}/>
-              <label for="sound-notif">Enable Sound Chime on Success</label>
-            </div>
-            <div class="form-checkbox">
               <input id="desktop-notif" type="checkbox" bind:checked={desktop_notifications}/>
               <label for="desktop-notif">Show Windows Desktop Notifications</label>
             </div>
@@ -9371,6 +9436,104 @@ async function testWebhook(wh: any) {
               </select>
               <span style="font-size: 10px; color: var(--text-muted);">Caps how many logs upload to dps.report at once.</span>
             </div>
+          </div>
+        </section>
+
+        <!-- ─── CARD: Sound ─── -->
+        <section class="settings-card">
+          <header class="settings-card-head">
+            <span class="settings-card-icon"><i class="fa-solid fa-volume-high"></i></span>
+            <div class="settings-card-titles">
+              <h3>Sound</h3>
+              <p>Play a short chime when a log finishes uploading.</p>
+            </div>
+          </header>
+          <div class="settings-card-body">
+            <div class="form-checkbox">
+              <input id="sound-notif" type="checkbox" bind:checked={sound_notifications} onchange={() => persistConfig()}/>
+              <label for="sound-notif">Play sound on successful upload</label>
+            </div>
+
+            <div class="sound-settings">
+              <div class="sound-row">
+                <label for="sound-select">Built-in sound</label>
+                {#if custom_sound_path}
+                  <div class="sound-current">
+                    <i class="fa-solid fa-waveform"></i>
+                    <span>Custom: {custom_sound_name()}</span>
+                  </div>
+                {:else}
+                  <select id="sound-select" class="settings-select" bind:value={sound_id} onchange={() => persistConfig()}>
+                    <option value="chime">Classic Chime</option>
+                    <option value="soft_bell">Soft Bell</option>
+                    <option value="rising_two_note">Rising Two-Note</option>
+                    <option value="success_arpeggio">Success Arpeggio</option>
+                  </select>
+                {/if}
+              </div>
+
+              <div class="sound-row">
+                <span id="test-label">Test sound</span>
+                <div class="sound-actions">
+                  <button type="button" class="sound-btn primary" onclick={test_sound}>Play</button>
+                  <button type="button" class="sound-btn" onclick={stop_sound}>Stop</button>
+                </div>
+              </div>
+
+              <div class="sound-row">
+                <label for="custom-sound">Custom sound</label>
+                <div class="sound-actions">
+                  <button id="custom-sound" type="button" class="sound-btn" onclick={import_custom_sound}>
+                    {custom_sound_path ? "Replace custom sound" : "Import custom sound"}
+                  </button>
+                  {#if custom_sound_path}
+                    {#if confirm_remove_custom}
+                      <button type="button" class="sound-btn danger" onclick={remove_custom_sound}>Yes, remove</button>
+                      <button
+                        type="button"
+                        class="sound-btn"
+                        onclick={() => (confirm_remove_custom = false)}
+                      >Cancel</button>
+                    {:else}
+                      <button type="button" class="sound-btn danger" onclick={remove_custom_sound}>Remove</button>
+                    {/if}
+                  {/if}
+                </div>
+              </div>
+
+              {#if custom_sound_path}
+                <div class="sound-file">
+                  <i class="fa-solid fa-file-audio"></i>
+                  <span>{custom_sound_name()}</span>
+                  <span class="sound-hint">MP3 or WAV · max 5 MB · max 10 seconds</span>
+                </div>
+              {/if}
+
+              <div class="sound-volume-row">
+                <label for="sound-volume">Volume</label>
+                <input
+                  id="sound-volume"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  bind:value={sound_volume}
+                  onchange={() => persistConfig()}
+                />
+                <span class="sound-value">{sound_volume}%</span>
+              </div>
+            </div>
+
+            {#if sound_message}
+              <div
+                class="sound-message"
+                class:error={sound_message.startsWith("Could not") ||
+                  sound_message.startsWith("The custom") ||
+                  sound_message.startsWith("Custom sound removed from settings")}
+                aria-live="polite"
+              >{sound_message}</div>
+            {/if}
+            <span class="help">Test works even when upload sounds are off; uploads stay silent. Supported custom sound extensions: .mp3 and .wav.</span>
           </div>
         </section>
 
