@@ -33,9 +33,22 @@
     boons: BoonStat[];
   }
   interface LogStats {
-    boss_name: string; duration_sec: number;
-    players: PlayerStat[]; targets: TargetStat[]; total_dps: number;
-  }
+      boss_name: string; duration_sec: number;
+      players: PlayerStat[]; targets: TargetStat[]; total_dps: number;
+    }
+
+    interface SummaryPlayer {
+      name: string;
+      account: string;
+      label: string;
+      profession: string;
+      dps: number;
+      damageTaken: number;
+      cleanses: number;
+      downCount: number;
+      boons: Record<string, number>;
+      phaseDps: Record<string, number>;
+    }
   interface LogFull { stats: LogStats; raw: any; }
 
   // Compact stats caches are keyed by file and persisted across launches.
@@ -93,8 +106,11 @@
   } = $props();
 
   let loading = $state(true);
-  let error = $state<string | null>(null);
-  let stats = $state<LogStats | null>(null);
+    let error = $state<string | null>(null);
+    let stats = $state<LogStats | null>(null);
+    // Fallback when Wingman has a saved summary but not the full EI JSON.
+    let summary = $state<any>(null);
+    let reloadToken = $state(0);
   // Mechanic report parsed from the raw dps.report JSON (Cerus → full; others →
   // null or a graceful empty-shaped report with at least `summary`).
   let mechanics = $state<MechanicReport | null>(null);
@@ -1188,12 +1204,86 @@
   // concurrent fetches to dps.report — on a flaky WiFi link a burst of large
   // (30MB+) responses can saturate the link and drop the connection.
   let inflight: Promise<unknown> | null = null;
-  $effect(() => {
-    if (!permalink && !localPath && !external) return;
-    const cacheKey = external ? `external:${external.id}` : (localPath || permalink);
-    const statsCacheFile = localPath || (external ? `external:${external.id}` : null);
-    // Opening a different log resets the phase selection.
-    selectedPhase = 0;
+
+    const summaryPlayers = $derived.by((): SummaryPlayer[] => {
+        const rawPlayers = Array.isArray(summary?.players) ? summary.players : [];
+        return rawPlayers
+          .map((p: any, i: number): SummaryPlayer => {
+          const name = String(p?.name || p?.account || `Player ${i + 1}`);
+          const account = String(p?.account || "");
+          return {
+            name,
+            account,
+            label: account ? `${name} (${account})` : name,
+            profession: String(p?.profession || ""),
+            dps: Number(p?.dps) || 0,
+            damageTaken: Number(p?.damageTaken) || 0,
+            cleanses: Number(p?.cleanses) || 0,
+            downCount: Number(p?.downCount) || 0,
+            boons: p?.boonGeneration && typeof p.boonGeneration === "object" ? p.boonGeneration : {},
+            phaseDps: p?.phaseDps && typeof p.phaseDps === "object" ? p.phaseDps : {},
+          };
+        })
+        .sort((a: SummaryPlayer, b: SummaryPlayer) => b.dps - a.dps);
+    });
+
+    const summaryPhasePlayers = $derived(summaryPlayers.slice(0, 6));
+    const summaryPhaseRows = $derived.by(() => {
+      if (summaryPhasePlayers.length === 0) return [];
+      const counts = new Map<string, number>();
+      for (const p of summaryPhasePlayers) {
+        for (const key of Object.keys(p.phaseDps)) {
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      }
+      return [...counts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 10)
+        .map(([name]) => ({
+          name,
+          values: Object.fromEntries(
+            summaryPhasePlayers.map((p) => [p.label, Number(p.phaseDps[name]) || 0]),
+          ),
+        }));
+    });
+
+    function topBoonText(boons: Record<string, number>): string {
+      return Object.entries(boons || {})
+        .filter(([, v]) => typeof v === "number" && Number.isFinite(v) && v > 0)
+        .sort((a, b) => (b[1] as number) - (a[1] as number))
+        .slice(0, 3)
+        .map(([k, v]) => `${k} ${(v as number).toFixed(1)}`)
+        .join(" · ") || "—";
+    }
+
+    const summaryDuration = $derived(Number(summary?.duration_sec) || 0);
+    const summaryGroupDps = $derived(Number(summary?.group_dps) || 0);
+    const summaryHp = $derived(summary?.hp_left == null ? null : Number(summary.hp_left));
+    const summaryMode = $derived(summary?.is_lcm ? "LCM" : summary?.is_cm ? "CM" : "Normal");
+    const summaryResult = $derived(
+      summary?.success === true ? "Success" : summary?.success === false ? "Wipe" : "—",
+    );
+
+    function retryStats() {
+      summary = null;
+      error = null;
+      stats = null;
+      mechanics = null;
+      phaseStats = null;
+      defenseSupport = null;
+      inflight = null;
+      reloadToken++;
+    }
+
+    $effect(() => {
+        if (!permalink && !localPath && !external) return;
+        const cacheKey = external ? `external:${external.id}` : (localPath || permalink);
+        const statsCacheFile = localPath || (external ? `external:${external.id}` : null);
+        void reloadToken;
+        summary = null;
+        if (reloadToken > 0) statsCache.delete(cacheKey);
+        // Opening a different log resets the phase selection.
+        selectedPhase = 0;
     const cachedMem = statsCache.get(cacheKey);
     if (cachedMem && cachedMem.version === STATS_CACHE_VERSION) {
       stats = cachedMem.stats;
@@ -1340,8 +1430,20 @@
           : (isAhCm ? "exposed"
           : (isHT && revealFeatureReady && (mechanics?.revealedBreakers.length ?? 0) > 0 ? "revealed" : "boon")))))));
       } catch (e: any) {
-        error = typeof e === "string" ? e : (e?.message || "Failed to load stats");
-      } finally {
+              const message = typeof e === "string" ? e : (e?.message || "Failed to load stats");
+              if (external) {
+                try {
+                  const s = await invoke("get_external_log_summary", { id: external.id }) as any;
+                  summary = s;
+                  error = null;
+                } catch (e2: any) {
+                  const summaryMessage = typeof e2 === "string" ? e2 : (e2?.message || "Summary unavailable");
+                  error = `${message}\n\nSummary also unavailable: ${summaryMessage}`;
+                }
+              } else {
+                error = message;
+              }
+            } finally {
         loading = false;
       }
     })();
@@ -1417,23 +1519,109 @@
           <i class="fa-solid fa-chart-bar"></i> Stats
         </div>
         <div class="stats-modal-sub">
-          {stats ? stats.boss_name : (bossName || "Encounter")}
-          {#if stats}· {fmt(stats.duration_sec)}s · {stats.players.length} players{/if}
-        </div>
+                  {stats ? stats.boss_name : summary ? summary.boss_name : (bossName || "Encounter")}
+                  {#if stats}· {fmt(stats.duration_sec)}s · {stats.players.length} players
+                  {:else if summary}· {fmtTime(summaryDuration)}s · {summary.num_players} players · {summaryMode}{/if}
+                </div>
       </div>
       <button class="stats-modal-close" onclick={onClose} aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
     </div>
 
     {#if loading}
-      <div class="stats-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading combat data…</div>
-    {:else if error}
-      <div class="stats-error">
-        <i class="fa-solid fa-triangle-exclamation"></i>
-        <div>
-          <div class="stats-error-title">Couldn't load stats</div>
-          <div class="stats-error-msg">{error}</div>
-        </div>
-      </div>
+          <div class="stats-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading combat data…</div>
+        {:else if summary}
+          <div class="stats-summary">
+            <div class="stats-summary-notice">
+              <i class="fa-solid fa-circle-info"></i>
+              <div>
+                <strong>Summary only.</strong> GW2 Wingman has the saved summary for this log, not the full combat data. Phase and mechanic tabs need the full EI JSON and aren’t available.
+              </div>
+              <button class="stats-btn" onclick={retryStats}>Try again</button>
+            </div>
+
+            <div class="stats-summary-head">
+              <div class="summary-stat"><span>Mode</span><b>{summaryMode}</b></div>
+              <div class="summary-stat"><span>Result</span><b>{summaryResult}</b></div>
+              <div class="summary-stat"><span>Duration</span><b>{fmtTime(summaryDuration)}</b></div>
+              <div class="summary-stat"><span>Players</span><b>{summaryPlayers.length}</b></div>
+              <div class="summary-stat"><span>Group DPS</span><b>{fmt(summaryGroupDps)}</b></div>
+              <div class="summary-stat"><span>HP left</span><b>{summaryHp == null ? "—" : `${Math.round(summaryHp * 100)}%`}</b></div>
+            </div>
+
+            <div class="stats-summary-section">
+              <h3>Top players</h3>
+              {#if summaryPlayers.length}
+                <div class="summary-table-wrap">
+                  <table class="summary-table">
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        <th>Player</th>
+                        <th>Class</th>
+                        <th class="num">DPS</th>
+                        <th class="num">Damage taken</th>
+                        <th class="num">Cleanses</th>
+                        <th class="num">Downs</th>
+                        <th>Boon generation</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {#each summaryPlayers.slice(0, 12) as p, i}
+                        <tr>
+                          <td>{i + 1}</td>
+                          <td>
+                            <b>{p.name}</b>
+                            {#if p.account}<span class="summary-account">{p.account}</span>{/if}
+                          </td>
+                          <td>{p.profession || "—"}</td>
+                          <td class="num">{fmt(p.dps)}</td>
+                          <td class="num">{fmt(p.damageTaken)}</td>
+                          <td class="num">{fmt(p.cleanses)}</td>
+                          <td class="num">{fmt(p.downCount)}</td>
+                          <td class="summary-boons">{topBoonText(p.boons)}</td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              {:else}
+                <div class="summary-empty">No player summary is available for this log.</div>
+              {/if}
+            </div>
+
+            {#if summaryPhaseRows.length}
+              <div class="stats-summary-section">
+                <h3>DPS by phase</h3>
+                <div class="summary-table-wrap">
+                  <table class="summary-table summary-phase">
+                    <thead>
+                      <tr>
+                        <th>Phase</th>
+                        {#each summaryPhasePlayers as p}<th>{p.label}</th>{/each}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {#each summaryPhaseRows as row}
+                        <tr>
+                          <td>{row.name}</td>
+                          {#each summaryPhasePlayers as p}<td class="num">{fmt(row.values[p.label] ?? 0)}</td>{/each}
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {:else if error}
+          <div class="stats-error">
+            <i class="fa-solid fa-triangle-exclamation"></i>
+            <div>
+              <div class="stats-error-title">Couldn't load stats</div>
+              <div class="stats-error-msg">{error}</div>
+              <button class="stats-btn" onclick={retryStats}>Try again</button>
+            </div>
+          </div>
     {:else if stats}
       <div class="stats-body">
         <!-- ── Top tab strip (full width) ── -->
@@ -2851,7 +3039,85 @@
   .stats-loading, .stats-error { padding: 40px 20px; text-align: center; color: var(--text-muted); display: flex; gap: 12px; align-items: center; justify-content: center; }
   .stats-error { color: #fca5a5; flex-direction: column; }
   .stats-error-title { font-weight: 700; color: #fff; margin-bottom: 4px; }
-  .stats-error-msg { font-size: 11px; max-width: 460px; }
+    .stats-error-msg { font-size: 11px; max-width: 460px; }
+
+    /* ── External-log fallback: Wingman summary only, no full EI JSON ── */
+    .stats-summary {
+        display: flex; flex-direction: column; gap: 14px;
+        flex: 1; min-height: 0; overflow: auto; padding-right: 4px;
+        justify-content: flex-start;
+      }
+      .stats-summary-notice,
+      .stats-summary-head,
+      .stats-summary-section { flex: 0 0 auto; }
+    .stats-summary-notice {
+      display: flex; gap: 10px; align-items: flex-start;
+      padding: 10px 12px; border-radius: 8px;
+      background: color-mix(in srgb, var(--warn) 12%, transparent);
+      border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+      font-size: 11px; line-height: 1.45; color: var(--text);
+    }
+    .stats-summary-notice > i { color: var(--warn); margin-top: 1px; }
+    .stats-summary-notice strong { color: #fff; }
+    .stats-summary-head {
+      display: flex; flex-wrap: wrap; gap: 10px 24px;
+      padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+      background: color-mix(in srgb, #fff 2%, transparent);
+    }
+    .summary-stat {
+      display: flex; flex-direction: column; gap: 2px;
+      font-size: 9px; font-weight: 800; text-transform: uppercase;
+      letter-spacing: .06em; color: var(--text-muted);
+    }
+    .summary-stat b {
+      font-size: 13px; font-weight: 800; color: #fff;
+      text-transform: none; letter-spacing: 0;
+    }
+    .stats-summary-section h3 {
+      margin: 0 0 6px; font-size: 10px; font-weight: 800;
+      text-transform: uppercase; letter-spacing: .08em; color: var(--text-muted);
+    }
+    .summary-table-wrap {
+      overflow: auto; max-height: 380px;
+      border: 1px solid var(--border); border-radius: 8px;
+    }
+    .summary-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    .summary-table th {
+      position: sticky; top: 0; z-index: 1;
+      background: var(--bg-card); color: var(--text-muted);
+      text-align: left; font-size: 9px; font-weight: 800;
+      text-transform: uppercase; letter-spacing: .06em;
+      padding: 7px 8px; border-bottom: 1px solid var(--border); white-space: nowrap;
+    }
+    .summary-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+      vertical-align: top;
+    }
+    .summary-table tbody tr:last-child td { border-bottom: 0; }
+    .summary-table tbody tr:hover { background: color-mix(in srgb, #fff 4%, transparent); }
+    .summary-table .num {
+      text-align: right; font-variant-numeric: tabular-nums;
+      color: #fff; font-weight: 700; white-space: nowrap;
+    }
+    .summary-account {
+      display: block; font-size: 9px; color: var(--text-muted);
+      font-weight: 500; margin-top: 1px;
+    }
+    .summary-boons { color: var(--text-muted); font-size: 10px; white-space: nowrap; }
+    .summary-empty { padding: 14px; font-size: 11px; color: var(--text-muted); }
+    .summary-phase th, .summary-phase td { text-align: right; }
+    .summary-phase th:first-child, .summary-phase td:first-child {
+      text-align: left; white-space: normal;
+    }
+    .stats-btn {
+      margin-top: 10px; align-self: flex-start;
+      background: color-mix(in srgb, var(--accent) 18%, transparent);
+      border: 1px solid var(--accent); color: #fff;
+      font: inherit; font-size: 11px; font-weight: 700;
+      padding: 7px 12px; border-radius: 7px; cursor: pointer;
+    }
+    .stats-btn:hover { background: color-mix(in srgb, var(--accent) 28%, transparent); }
 
   /* ── Body: sidebar + content ── */
   .stats-body { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }

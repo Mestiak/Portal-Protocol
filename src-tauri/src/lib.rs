@@ -754,14 +754,14 @@ async fn toggle_favorite(app: AppHandle, file_path: String) -> Result<bool, Stri
 #[tauri::command]
 async fn retry_wingman_import(app: AppHandle, file_path: String) -> Result<(), String> {
     // Resolve the permalink first, then mark in-progress. Checking the link
-        // before the write avoids leaving a stale "in_progress" when the log has no
-        // dps.report permalink. The network call happens OUTSIDE the history lock.
-        let record = load_history_record(&app, &file_path)?
-            .ok_or_else(|| "Log not found / no dps.report link".to_string())?;
-        let permalink = record
-            .url
-            .ok_or_else(|| "Log not found / no dps.report link".to_string())?;
-        mark_wingman_status(&app, &file_path, "in_progress")?;
+    // before the write avoids leaving a stale "in_progress" when the log has no
+    // dps.report permalink. The network call happens OUTSIDE the history lock.
+    let record = load_history_record(&app, &file_path)?
+        .ok_or_else(|| "Log not found / no dps.report link".to_string())?;
+    let permalink = record
+        .url
+        .ok_or_else(|| "Log not found / no dps.report link".to_string())?;
+    mark_wingman_status(&app, &file_path, "in_progress")?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -784,7 +784,7 @@ async fn retry_wingman_import(app: AppHandle, file_path: String) -> Result<(), S
                 if v.get("inDB").and_then(|b| b.as_bool()) == Some(true) {
                     known_outcome = Some("imported".to_string());
                 } else if v.get("inQueue").and_then(|b| b.as_bool()) == Some(true) {
-                    known_outcome = Some("in_progress".to_string());
+                    known_outcome = Some("queued".to_string());
                 }
             }
         }
@@ -804,14 +804,23 @@ async fn retry_wingman_import(app: AppHandle, file_path: String) -> Result<(), S
                 if status.is_success() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                         let success = v.get("success").and_then(|s| s.as_i64());
-                        let note = v.get("note").and_then(|s| s.as_str()).unwrap_or("").to_lowercase();
-                        if success == Some(0) || note.contains("already") || note.contains("in wingman") {
+                        let note = v
+                            .get("note")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        if success == Some(1) {
+                            "queued".to_string()
+                        } else if success == Some(0)
+                            || note.contains("already")
+                            || note.contains("in wingman")
+                        {
                             "imported".to_string()
                         } else {
-                            "done".to_string()
+                            "failed".to_string()
                         }
                     } else {
-                        "done".to_string()
+                        "queued".to_string()
                     }
                 } else {
                     "failed".to_string()
@@ -825,22 +834,23 @@ async fn retry_wingman_import(app: AppHandle, file_path: String) -> Result<(), S
     };
 
     mark_wingman_status(&app, &file_path, &outcome)?;
-        Ok(())
-    }
+    Ok(())
+}
 
 // Lightweight re-check of Wingman's DB/queue state for a log that is currently
-// stuck in "in_progress". Does NOT run Elite Insights or re-upload; it only
-// asks Wingman whether the log is already imported or queued and flips the
-// persisted status accordingly. Used by the 20s safety net and startup recovery.
+// stuck in "in_progress". Does NOT run Elite Insights or re-upload; it asks
+// Wingman whether the log is imported or queued and flips the persisted status.
+// Returns the resolved status so the UI can decide whether to start a retry.
+// Used by the 20s safety net, startup recovery and the Pending badge click.
 #[tauri::command]
-async fn verify_wingman_status(app: AppHandle, file_path: String) -> Result<(), String> {
+async fn verify_wingman_status(app: AppHandle, file_path: String) -> Result<String, String> {
     let config = crate::config::load_config(&app);
     if !config.wingman_enabled {
-        return Ok(());
+        return Ok("unavailable".to_string());
     }
-    let rec = load_history_record(&app, &file_path)?;
-        let Some(rec) = rec else { return Ok(()) };
-        let permalink = rec.url.clone();
+    let rec = load_history_record(&app, &file_path)?
+        .ok_or_else(|| "Log not found".to_string())?;
+    let permalink = rec.url.clone();
     let account = if !config.wingman_account.trim().is_empty() {
         config.wingman_account.clone()
     } else {
@@ -853,55 +863,80 @@ async fn verify_wingman_status(app: AppHandle, file_path: String) -> Result<(), 
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let mut outcome: Option<String> = None;
-
-    if let Some(link) = permalink {
-        // Link import path: ask Wingman's queue/DB.
+    let outcome = if let Some(link) = permalink {
+        // Link path: Wingman's queue/DB is authoritative. If it doesn't know
+        // the log, import it idempotently and map the result to queued/imported.
         let precheck_url = format!(
             "https://gw2wingman.nevermindcreations.de/api/checkLogQueuedOrDB?link={}",
             link
         );
+        let mut outcome: Option<String> = None;
         if let Ok(resp) = client.get(&precheck_url).send().await {
             if let Ok(text) = resp.text().await {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                     if v.get("inDB").and_then(|b| b.as_bool()) == Some(true) {
                         outcome = Some("imported".to_string());
                     } else if v.get("inQueue").and_then(|b| b.as_bool()) == Some(true) {
-                        outcome = Some("in_progress".to_string());
+                        outcome = Some("queued".to_string());
                     }
                 }
             }
         }
-        // If Wingman doesn't know, try importing by link (idempotent).
+
         if outcome.is_none() {
             let url = format!(
                 "https://gw2wingman.nevermindcreations.de/api/importLogQueued?link={}",
                 link
             );
-            if let Ok(resp) = client.get(&url).send().await {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                if status.is_success() {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                        let success = v.get("success").and_then(|s| s.as_i64());
-                        let note = v.get("note").and_then(|s| s.as_str()).unwrap_or("").to_lowercase();
-                        if success == Some(0) || note.contains("already") || note.contains("in wingman") {
-                            outcome = Some("imported".to_string());
+            match client.get(&url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    eprintln!("[uploader] Wingman verify import status for {}: {}, body: {}", link, status, text);
+                    if status.is_success() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            let success = v.get("success").and_then(|s| s.as_i64());
+                            let note = v
+                                .get("note")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            if success == Some(1) {
+                                "queued".to_string()
+                            } else if success == Some(0)
+                                || note.contains("already")
+                                || note.contains("in wingman")
+                            {
+                                "imported".to_string()
+                            } else {
+                                "failed".to_string()
+                            }
                         } else {
-                            outcome = Some("done".to_string());
+                            // Wingman's documented success response is JSON. A
+                            // 200 non-JSON body is ambiguous; treat it as queued
+                            // only when it looks like an accept, otherwise failed.
+                            let lower = text.to_lowercase();
+                            if lower.contains("added to queue") || lower.contains("success:1") {
+                                "queued".to_string()
+                            } else {
+                                "failed".to_string()
+                            }
                         }
                     } else {
-                        outcome = Some("done".to_string());
+                        "failed".to_string()
                     }
-                } else {
-                    outcome = Some("failed".to_string());
                 }
-            } else {
-                outcome = Some("failed".to_string());
+                Err(e) => {
+                    eprintln!("[uploader] Wingman verify import error for {}: {}", link, e);
+                    "failed".to_string()
+                }
             }
+        } else {
+            outcome.unwrap()
         }
     } else {
-        // Raw upload path: pre-check by file metadata.
+        // Raw path: /checkUpload with valid metadata. False = already in the
+        // DB; True = still uploadable; Error/unusable = inconclusive.
         let file_name = std::path::Path::new(&file_path)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -934,22 +969,19 @@ async fn verify_wingman_status(app: AppHandle, file_path: String) -> Result<(), 
                     let t = text.trim().to_lowercase();
                     if t == "true" { Some(true) } else if t == "false" { Some(false) } else { None }
                 };
-                if ok == Some(false) {
-                    outcome = Some("imported".to_string());
-                }
+                return Ok(match ok {
+                    Some(false) => "imported".to_string(),
+                    _ => "in_progress".to_string(),
+                });
             }
         }
-        // If Wingman doesn't have it, leave as in_progress (don't re-run EI here).
-        if outcome.is_none() {
-            outcome = Some("in_progress".to_string());
-        }
-    }
+        // Precheck unreachable: don't claim imported/failed; let the UI retry.
+        "in_progress".to_string()
+    };
 
-    if let Some(o) = outcome {
-            let _ = mark_wingman_status(&app, &file_path, &o);
-        }
-        Ok(())
-    }
+    let _ = mark_wingman_status(&app, &file_path, &outcome);
+    Ok(outcome)
+}
 
     // local Elite Insights to produce the JSON+HTML bundle and upload that to
     // Wingman via /api/uploadProcessed instead of importing by dps.report link.
@@ -1056,89 +1088,106 @@ pub async fn wingman_raw_upload(app: AppHandle, file_path: String) -> Result<(),
     };
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+            .timeout(std::time::Duration::from_secs(300))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
-    // Pre-check duplicates.
-    let precheck_url = format!(
-        "https://gw2wingman.nevermindcreations.de/api/checkUpload?file={}&timestamp={}&filesize={}&account={}",
-        file_name.replace(' ', "%20"),
-        file_ts,
-        file_size,
-        account.replace(' ', "%20")
-    );
-    let mut known_outcome: Option<String> = None;
-    if let Ok(resp) = client.get(&precheck_url).send().await {
-        if let Ok(text) = resp.text().await {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                // checkUpload returns "True"/"False"/"Error" as strings or booleans
-                let ok = v.as_bool().or_else(|| {
-                    v.as_str().map(|s| s.eq_ignore_ascii_case("true"))
-                });
-                if ok == Some(false) {
-                    // Already exists or not uploadable
-                    known_outcome = Some("imported".to_string());
-                }
-            } else {
-                let t = text.trim().to_lowercase();
-                if t == "false" {
-                    known_outcome = Some("imported".to_string());
-                }
+        // Pre-check duplicates. With valid metadata, "False" means the log already
+        // exists in the database; "True" means an upload is possible; "Error"
+        // means Wingman can't accept uploads right now.
+        let precheck_url = format!(
+            "https://gw2wingman.nevermindcreations.de/api/checkUpload?file={}&timestamp={}&filesize={}&account={}",
+            file_name.replace(' ', "%20"),
+            file_ts,
+            file_size,
+            account.replace(' ', "%20")
+        );
+        let mut known_outcome: Option<String> = None;
+        if let Ok(resp) = client.get(&precheck_url).send().await {
+            if let Ok(text) = resp.text().await {
+                let ok = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    v.as_bool().or_else(|| {
+                        v.as_str().map(|s| s.eq_ignore_ascii_case("true"))
+                    })
+                } else {
+                    let t = text.trim().to_lowercase();
+                    match t.as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    }
+                };
+                known_outcome = match ok {
+                    Some(false) => Some("imported".to_string()),
+                    Some(true) => None,
+                    None => {
+                        eprintln!("[uploader] Wingman checkUpload returned unusable response: {}", text);
+                        Some("failed".to_string())
+                    }
+                };
             }
         }
-    }
 
-    let outcome = if let Some(o) = known_outcome {
-        o
-    } else {
-        // Upload
-        let raw_bytes = std::fs::read(&file_path).unwrap_or_default();
-        let json_bytes = std::fs::read(&json_path).unwrap_or_default();
-        let html_bytes = std::fs::read(&html_path).unwrap_or_default();
+        let outcome = if let Some(o) = known_outcome {
+            o
+        } else {
+            // Upload
+            let raw_bytes = std::fs::read(&file_path).unwrap_or_default();
+            let json_bytes = std::fs::read(&json_path).unwrap_or_default();
+            let html_bytes = std::fs::read(&html_path).unwrap_or_default();
 
-        let part_file = reqwest::multipart::Part::bytes(raw_bytes)
-            .file_name(file_name.clone())
-            .mime_str("application/octet-stream")
-            .unwrap();
-        let part_json = reqwest::multipart::Part::bytes(json_bytes)
-            .file_name(json_path.file_name().unwrap_or_default().to_string_lossy().to_string())
-            .mime_str("application/json")
-            .unwrap();
-        let part_html = reqwest::multipart::Part::bytes(html_bytes)
-            .file_name(html_path.file_name().unwrap_or_default().to_string_lossy().to_string())
-            .mime_str("text/html")
-            .unwrap();
+            let part_file = reqwest::multipart::Part::bytes(raw_bytes)
+                .file_name(file_name.clone())
+                .mime_str("application/octet-stream")
+                .unwrap();
+            let part_json = reqwest::multipart::Part::bytes(json_bytes)
+                .file_name(json_path.file_name().unwrap_or_default().to_string_lossy().to_string())
+                .mime_str("application/json")
+                .unwrap();
+            let part_html = reqwest::multipart::Part::bytes(html_bytes)
+                .file_name(html_path.file_name().unwrap_or_default().to_string_lossy().to_string())
+                .mime_str("text/html")
+                .unwrap();
 
-        let form = reqwest::multipart::Form::new()
-            .part("file", part_file)
-            .part("jsonfile", part_json)
-            .part("htmlfile", part_html)
-            .text("account", account.clone());
+            let form = reqwest::multipart::Form::new()
+                .part("file", part_file)
+                .part("jsonfile", part_json)
+                .part("htmlfile", part_html)
+                .text("account", account.clone());
 
-        match client
-            .post("https://gw2wingman.nevermindcreations.de/uploadProcessed")
-            .multipart(form)
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                eprintln!("[uploader] Wingman raw upload status: {}, body: {}", status, text);
-                if status.is_success() {
-                    "imported".to_string()
-                } else {
+            match client
+                .post("https://gw2wingman.nevermindcreations.de/uploadProcessed")
+                .multipart(form)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    eprintln!("[uploader] Wingman raw upload status: {}, body: {}", status, text);
+                    if !status.is_success() {
+                        "failed".to_string()
+                    } else {
+                        // /uploadProcessed returns the processed JSON on success and
+                        // the literal "False" (or an error body) otherwise. A bare
+                        // 2xx is not proof of import.
+                        let lower = text.trim().to_lowercase();
+                        let body_is_json = text.trim_start().starts_with('{') || text.trim_start().starts_with('[');
+                        if lower == "true" || body_is_json {
+                            "imported".to_string()
+                        } else {
+                            eprintln!("[uploader] Wingman raw upload returned a non-import body: {}", text);
+                            "failed".to_string()
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[uploader] Wingman raw upload error: {}", e);
                     "failed".to_string()
                 }
             }
-            Err(e) => {
-                eprintln!("[uploader] Wingman raw upload error: {}", e);
-                "failed".to_string()
-            }
-        }
-    };
+        };
 
     // Cleanup generated files.
     let _ = std::fs::remove_file(&json_path);
@@ -1199,7 +1248,7 @@ fn mark_wingman_status(
 fn set_wingman_status(app: &AppHandle, file_path: &str, status: &str) {
     let _ = mark_wingman_status(app, file_path, status);
     // Rotating audit log (D1): append terminal outcomes.
-    if status == "failed" || status == "imported" || status == "done" {
+    if status == "failed" || status == "imported" || status == "queued" || status == "done" {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1723,6 +1772,7 @@ pub fn run() {
             external::refresh_external_log,
             external::delete_external_log,
             external::get_external_log_full,
+            external::get_external_log_summary,
             external::get_external_multi_boss,
             external::get_external_multi_targets,
             external::add_external_note,

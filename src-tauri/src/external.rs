@@ -1159,6 +1159,40 @@ pub async fn get_external_multi_targets(
 }
 
 #[command]
+pub async fn get_external_log_summary(app: AppHandle, id: String) -> Result<Value, String> {
+    let rec = get_record(&app, &id)?
+        .ok_or_else(|| "External log not found.".to_string())?;
+    let raw = match rec.source.as_str() {
+        "wingman" => fetch_json(
+            &format!("{WINGMAN_BASE}/api/getMetadata/{}", rec.link_id),
+            Service::Wingman,
+        )
+        .await?,
+        "dpsreport" => fetch_dps_json(&rec.link_id).await?,
+        _ => return Err("Unknown external log source.".to_string()),
+    };
+    // `squadDmg` is total damage dealt by the squad, so divide by the fight
+    // length for a group DPS figure. dps.report's shaped `group_dps` is already a DPS.
+    let squad = raw.get("squadDmg").and_then(|v| v.as_f64()).unwrap_or(rec.group_dps);
+    let group_dps = if rec.duration_sec > 0.0 {
+        squad / rec.duration_sec
+    } else {
+        squad
+    };
+    Ok(json!({
+        "boss_name": rec.boss_name,
+        "success": rec.success,
+        "is_cm": rec.is_cm,
+        "is_lcm": rec.is_lcm,
+        "duration_sec": rec.duration_sec,
+        "group_dps": group_dps,
+        "hp_left": rec.hp_left,
+        "num_players": rec.num_players,
+        "players": raw.get("players").cloned().unwrap_or_else(|| json!([])),
+    }))
+}
+
+#[command]
 pub async fn get_external_log_full(app: AppHandle, id: String) -> Result<crate::uploader::LogFull, String> {
     let (source, link_id) = {
         let conn = db::open_db(&app)?;

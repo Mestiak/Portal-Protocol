@@ -4791,7 +4791,8 @@ async fn upload_file(
             if history.iter().any(|r| {
                 r.url.as_deref() == Some(permalink.as_str())
                     && (r.wingman_status.as_deref() == Some("imported")
-                        || r.wingman_status.as_deref() == Some("in_progress"))
+                        || r.wingman_status.as_deref() == Some("in_progress")
+                        || r.wingman_status.as_deref() == Some("queued"))
             }) {
                 return;
             }
@@ -4817,7 +4818,7 @@ async fn upload_file(
                         if v.get("inDB").and_then(|b| b.as_bool()) == Some(true) {
                             known_outcome = Some("imported");
                         } else if v.get("inQueue").and_then(|b| b.as_bool()) == Some(true) {
-                            known_outcome = Some("in_progress");
+                            known_outcome = Some("queued");
                         }
                     }
                 }
@@ -4846,8 +4847,9 @@ async fn upload_file(
                                     .and_then(|s| s.as_str())
                                     .unwrap_or("")
                                     .to_lowercase();
-                                if success == Some(1)
-                                    || success == Some(0)
+                                if success == Some(1) {
+                                    "queued".to_string()
+                                } else if success == Some(0)
                                     || note.contains("already")
                                     || note.contains("in wingman")
                                 {
@@ -4863,7 +4865,7 @@ async fn upload_file(
                                 {
                                     "imported".to_string()
                                 } else {
-                                    "imported".to_string()
+                                    "queued".to_string()
                                 }
                             }
                         } else {
@@ -4877,7 +4879,9 @@ async fn upload_file(
                 }
             };
             rec.wingman_status = Some(outcome.to_string());
+            let rec_for_event = rec.clone();
             let _ = crate::config::add_to_history(&app_clone, rec);
+            let _ = app_clone.emit("upload-status", rec_for_event);
         });
     }
 
@@ -4890,11 +4894,12 @@ async fn upload_file(
             let fp = record.file_path.clone();
             let app_clone = app.clone();
             let already = crate::config::load_history(&app).iter().any(|r| {
-                r.file_path == fp
-                    && (r.wingman_status.as_deref() == Some("imported")
-                        || r.wingman_status.as_deref() == Some("in_progress"))
-            });
-            if !already {
+                            r.file_path == fp
+                                && (r.wingman_status.as_deref() == Some("imported")
+                                    || r.wingman_status.as_deref() == Some("in_progress")
+                                    || r.wingman_status.as_deref() == Some("queued"))
+                        });
+                        if !already {
                             tauri::async_runtime::spawn(async move {
                                 let _ = crate::wingman_raw_upload(app_clone, fp).await;
                             });
