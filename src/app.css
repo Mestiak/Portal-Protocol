@@ -7019,6 +7019,165 @@ html.reduce-motion .session-pill {
   margin-bottom: 0;
 }
 
+/* ─── Sound settings ─── */
+.sound-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sound-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sound-row > label,
+.sound-row > span {
+  flex: 0 0 120px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.sound-row .settings-select {
+  flex: 1;
+  max-width: 340px;
+}
+
+.sound-current,
+.sound-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sound-current i,
+.sound-file i {
+  color: var(--accent);
+}
+
+.sound-current span,
+.sound-file span:first-of-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.sound-hint {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.sound-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.sound-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.sound-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.sound-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.sound-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sound-btn.primary {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: color-mix(in srgb, var(--accent) 75%, white);
+}
+
+.sound-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.sound-btn.danger {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+
+.sound-btn.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.sound-volume-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sound-volume-row label {
+  flex: 0 0 120px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.sound-volume-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.sound-value {
+  flex: 0 0 42px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.sound-message {
+  padding: 7px 9px;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.1);
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.sound-message:not(.error) {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+}
+
 /* Respect reduced-motion: kill non-essential animation */
 @media (prefers-reduced-motion: reduce) {
 

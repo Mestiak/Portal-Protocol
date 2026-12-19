@@ -137,10 +137,10 @@ pub fn scan_missing_logs_filtered_sync(
             continue;
         }
         let status = match queue.remove(&normalized).as_deref() {
-            Some("active") => MissingStatus::Active,
-            Some("queued") => MissingStatus::Queued,
-            _ => MissingStatus::Ready,
-        };
+                    Some("active") | Some("processing") => MissingStatus::Active,
+                    Some("queued") => MissingStatus::Queued,
+                    _ => MissingStatus::Ready,
+                };
         item.status = status;
         missing.push(item);
     }
@@ -370,6 +370,64 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// True when `path` exists and lives under `root`.
+///
+/// Markers and the configured folder can differ in letter case (skip records
+/// are sometimes written lowercase while the setting keeps the user's casing),
+/// and `Path::starts_with` is case-sensitive, so canonicalize when possible and
+/// fall back to a case-insensitive prefix comparison.
+fn path_is_within_root(path: &str, root: &Path) -> bool {
+    let candidate = Path::new(path);
+    if !candidate.exists() {
+        return false;
+    }
+    if let (Ok(candidate_canonical), Ok(root_canonical)) =
+        (fs::canonicalize(candidate), fs::canonicalize(root))
+    {
+        if candidate_canonical.starts_with(&root_canonical) {
+            return true;
+        }
+    }
+    let candidate_lower = candidate.to_string_lossy().to_lowercase();
+    let root_lower = root
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    candidate_lower == root_lower || candidate_lower.starts_with(&format!("{}\\", root_lower))
+}
+
+#[cfg(test)]
+mod path_scope_tests {
+    use super::path_is_within_root;
+    use std::path::Path;
+
+    #[test]
+        fn path_is_within_root_ignores_case() {
+            let root = std::env::temp_dir().join(format!("pp_path_case_{}", std::process::id()));
+            let canonical_root = root.join("Arclogs");
+            let lower_root = root.join("arclogs");
+            let file = canonical_root.join("sub").join("log.zevtc");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"").unwrap();
+
+            assert!(path_is_within_root(file.to_str().unwrap(), &lower_root));
+
+            let outside = root.join("Other");
+                        let outside_file = outside.join("log.zevtc");
+                        std::fs::create_dir_all(&outside).unwrap();
+                        std::fs::write(&outside_file, b"").unwrap();
+            assert!(!path_is_within_root(outside_file.to_str().unwrap(), &lower_root));
+
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+    #[test]
+    fn path_is_within_root_ignores_missing_files() {
+        let root = Path::new("C:\\definitely-not-a-real-folder");
+        assert!(!path_is_within_root("C:\\definitely-not-a-real-folder\\log.zevtc", root));
+    }
+}
+
 fn scan_snapshot_for_app(
     app: &AppHandle,
     offset: usize,
@@ -413,16 +471,18 @@ fn scan_snapshot_for_app(
         limit,
         options,
     )?;
-    // The scan already hid these paths via history. Count only paths that still
-    // exist so a stale marker from a deleted log doesn't inflate the "excluded"
-    // total in the modal summary.
-    snapshot.excludedMinFight = skipped_min_fight
-        .iter()
-        .filter(|path| {
-            let path = std::path::Path::new(path);
-            path.exists() && path.starts_with(&root)
-        })
-        .count() as u32;
+    // The scan already hid these paths via history. Count only existing regular
+        // files so a stale marker from a deleted log doesn't inflate the "excluded"
+        // total in the modal summary.
+        snapshot.excludedMinFight = skipped_min_fight
+                .iter()
+                .filter(|path| {
+                    path_is_within_root(path, &root)
+                        && fs::symlink_metadata(path)
+                            .map(|meta| meta.file_type().is_file())
+                            .unwrap_or(false)
+                })
+                .count() as u32;
     Ok(snapshot)
 }
 
@@ -1127,7 +1187,21 @@ mod tests {
     }
 
     #[test]
-    fn pagination_returns_complete_pages() {
+        fn processing_queue_entries_are_active_not_ready() {
+            let root = temp_dir("processing-status");
+            let log = root.join("processing.zevtc");
+            write(&log, "x");
+
+            let snapshot = scan(&root, &[], &[(log.to_str().unwrap(), "processing")], 10);
+            assert_eq!(snapshot.missingCount, 1);
+            assert_eq!(snapshot.readyCount, 0);
+            assert_eq!(snapshot.activeCount, 1);
+            assert_eq!(snapshot.items[0].status, MissingStatus::Active);
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn pagination_returns_complete_pages() {
         let root = temp_dir("pages");
         for index in 0..5 {
             write(&root.join(format!("{index:02}.zevtc")), "x");

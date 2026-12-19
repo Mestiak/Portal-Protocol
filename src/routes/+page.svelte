@@ -4,7 +4,7 @@
 
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { slide, scale, fly, fade } from "svelte/transition";
+    import { slide, scale, fly, fade } from "svelte/transition";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -19,8 +19,16 @@
   import AnalyticsDashboard from "./AnalyticsDashboard.svelte";
   import ApiTracker from "./ApiTracker.svelte";
   import PlannerTab from "./PlannerTab.svelte";
+  import CategoryTree from "../CategoryTree.svelte";
+    import type { CategoryNode, CategoryLog } from "../lib/manageLogsCategory";
+    import {
+      iconForExpansion,
+      iconForSection,
+      normalizeManageLogPath,
+    } from "../lib/manageLogsCategory";
   import { PROFESSIONS, ELITE_SPEC_ICONS, SPEC_CORE, PROFESSION_GROUPS } from "../lib/professionData";
   import { APP_FONTS, DEFAULT_FONT_ID, fontStack, ensureGoogleFontsLink } from "../lib/fonts";
+  import { soundEngine, type SoundId, type SoundSettings } from "../lib/soundEngine";
   import type { FormatterContext } from "../lib/logFormatter";
   import "../app.css";
 
@@ -507,8 +515,12 @@
                 }
 
         let missingSnapshot = $state<MissingLogsSnapshot | null>(null);
-        let missingModalOpen = $state(false);
-        let missingMinimized = $state(false);
+                let missingModalOpen = $state(false);
+                let missingMinimized = $state(false);
+                let manageTab = $state<"missed" | "category">("category");
+                let categoryResetToken = $state(0);
+                let categoryRefreshToken = $state(0);
+        let categoryRefreshing = $state(false);
         let missingScanning = $state(false);
         let missingLoadingMore = $state(false);
         let missingStarting = $state(false);
@@ -520,6 +532,8 @@
         let missingDeleteMinFight = $state(false);
         let deletingShortLogs = $state(false);
         let deleteShortLogsError = $state("");
+        let deleteShortLogsSummary = $state("");
+        let deleteShortLogsDetail = $state("");
             // Default the min-fight filter on when Settings sets a threshold; keep the
             // user's choice otherwise. The effect depends only on the setting.
             $effect(() => {
@@ -528,8 +542,22 @@
         let missingStartPending = $state(0);
         let missingStartPaused = $state(false);
         let missingScanSeq = 0;
-        let missingScanButton: HTMLButtonElement | null = $state(null);
-        let missingRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+                let missingScanButton: HTMLButtonElement | null = $state(null);
+                let missingRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+                let modalActionStatus = $state("");
+                let modalActionTimer: ReturnType<typeof setTimeout> | null = null;
+
+                function showModalActionStatus(message: string, autoHideMs?: number) {
+                  modalActionStatus = message;
+                  if (modalActionTimer) clearTimeout(modalActionTimer);
+                  modalActionTimer =
+                    autoHideMs == null
+                      ? null
+                      : setTimeout(() => {
+                          modalActionTimer = null;
+                          modalActionStatus = "";
+                        }, autoHideMs);
+                }
 
         let missingBatchUploading = $derived(missingBatchItems.filter((i) => i.status === "uploading").length);
         let missingBatchQueued = $derived(missingBatchItems.filter((i) => i.status === "queued").length);
@@ -553,11 +581,24 @@
                         });
                         let missingBatchHasMore = $derived(missingBatchItems.length > missingBatchPage.length);
     let missingSortedSnapshotItems = $derived.by(() => {
-      const rank: Record<MissingStatus, number> = { active: 0, queued: 1, ready: 2 };
-      return [...(missingSnapshot?.items ?? []), ...missingExtraItems].sort(
-        (a, b) => rank[a.status] - rank[b.status] || b.modifiedMs - a.modifiedMs,
-      );
-    });
+          const rank: Record<MissingStatus, number> = { active: 0, queued: 1, ready: 2 };
+          return [...(missingSnapshot?.items ?? []), ...missingExtraItems].sort(
+            (a, b) => rank[a.status] - rank[b.status] || b.modifiedMs - a.modifiedMs,
+          );
+        });
+        // Logs missing outside the current batch. Once a batch finishes, the batch
+        // list would otherwise stay visible and hide newer missing logs until restart.
+        let missingBatchPaths = $derived(new Set(missingBatchItems.map((item) => item.path)));
+        let missingOtherItems = $derived.by(() => {
+          if (!missingSnapshot) return [];
+          return missingSortedSnapshotItems.filter((item) => !missingBatchPaths.has(item.path));
+        });
+        let missingSnapshotLoadedCount = $derived(
+          missingSnapshot ? missingSnapshot.items.length + missingExtraItems.length : 0,
+        );
+        let missingSnapshotHasMore = $derived(
+          !!missingSnapshot && missingSnapshotLoadedCount < missingSnapshot.missingCount,
+        );
         let missingBatchActive = $derived(
                   missingBatchItems.some((i) => i.status === "queued" || i.status === "uploading" || i.status === "onHold"),
                 );
@@ -589,12 +630,20 @@
             return String(missingSnapshot?.readyCount ?? 0);
           }
           if (missingBatchActive) {
-                      return missingBatchUploading > 0
-                        ? `Uploading ${missingBatchUploading}`
-                        : `Queued ${missingBatchQueued}`;
-                    }
-                    if (missingBatchPaused) return "Paused";
-                    if (missingBatchFailed > 0) return `Failed ${missingBatchFailed}`;
+                                return missingBatchUploading > 0
+                                  ? `Uploading ${missingBatchUploading}`
+                                  : `Queued ${missingBatchQueued}`;
+                              }
+                              if (missingBatchPaused) return "Paused";
+                              if (
+                                missingBatchItems.length > 0 &&
+                                !missingBatchActive &&
+                                !missingBatchPaused &&
+                                missingOtherItems.length > 0
+                              ) {
+                                return `Other ${missingOtherItems.length}`;
+                              }
+                              if (missingBatchFailed > 0) return `Failed ${missingBatchFailed}`;
                               if (missingBatchDeleted > 0) {
                                 return missingBatchCompleted > 0
                                   ? `Completed ${missingBatchCompleted} · Deleted ${missingBatchDeleted}`
@@ -754,40 +803,53 @@
                                         }
 
     async function refreshMissingLogs(options: { showLoading?: boolean } = {}) {
-          const showLoading = options.showLoading ?? missingModalOpen;
-          const seq = ++missingScanSeq;
-          missingExtraItems = [];
-          if (showLoading) missingScanning = true;
-      try {
-              const options: MissingScanOptions = {
-                              excludeConvergences: missingExcludeConvergences,
-                              // Skipped logs stay hidden while min-fight checking is on, and
-                              // come back when the user explicitly allows them to upload.
-                              includeMinFightSkipped: !missingExcludeMinFight,
-                            };
-              const snapshot = await invoke<MissingLogsSnapshot>("scan_missing_logs", { options });
-              if (seq !== missingScanSeq) return;
-        missingSnapshot = snapshot;
-              missingError = snapshot.error ?? "";
-      } catch (e) {
-        if (seq !== missingScanSeq) return;
-        missingError = typeof e === "string" ? e : String(e);
-      } finally {
-        if (seq === missingScanSeq && showLoading) missingScanning = false;
-      }
-    }
-
-    async function showMissingMore() {
-          if (missingLoadingMore || !missingSnapshot || !missingHasMore) return;
-          missingLoadingMore = true;
-          try {
-            const page = await invoke<MissingLogItem[]>("get_missing_logs_page", {
-                      offset: missingLoadedCount,
-                      limit: 200,
-                                options: {
+              const showLoading = options.showLoading ?? missingModalOpen;
+              const seq = ++missingScanSeq;
+              missingExtraItems = [];
+              if (showLoading) {
+                missingScanning = true;
+                showModalActionStatus("Scanning…");
+              }
+              try {
+                  const options: MissingScanOptions = {
                                   excludeConvergences: missingExcludeConvergences,
-                                },
-                              });
+                                  // Skipped logs stay hidden while min-fight checking is on, and
+                                  // come back when the user explicitly allows them to upload.
+                                  includeMinFightSkipped: !missingExcludeMinFight,
+                                };
+                  const snapshot = await invoke<MissingLogsSnapshot>("scan_missing_logs", { options });
+                  if (seq !== missingScanSeq) return;
+            missingSnapshot = snapshot;
+                  missingError = snapshot.error ?? "";
+            } catch (e) {
+              if (seq !== missingScanSeq) return;
+              missingError = typeof e === "string" ? e : String(e);
+            } finally {
+                  // The latest scan owns the loading flag, even if it was started without a
+                  // loading spinner. Otherwise a background scan can leave the flag stuck
+                  // on and disable Rescan after a pause/resume.
+                  if (seq === missingScanSeq) {
+                    missingScanning = showLoading;
+                    if (missingModalOpen) {
+                      if (missingError) showModalActionStatus("Scan failed", 2400);
+                      else showModalActionStatus("Scanned", 1600);
+                    }
+                  }
+                }
+              }
+
+          async function showMissingMore() {
+            if (missingLoadingMore || !missingSnapshot || !missingSnapshotHasMore) return;
+            missingLoadingMore = true;
+            try {
+              const page = await invoke<MissingLogItem[]>("get_missing_logs_page", {
+                              offset: missingSnapshotLoadedCount,
+                              limit: 200,
+                              options: {
+                                excludeConvergences: missingExcludeConvergences,
+                                includeMinFightSkipped: !missingExcludeMinFight,
+                              },
+                            });
             if (page.length > 0) missingExtraItems = [...missingExtraItems, ...page];
           } catch (e) {
             missingError = typeof e === "string" ? e : String(e);
@@ -801,12 +863,32 @@
           missingBatchLimit += 200;
         }
 
-    async function openMissingLogs() {
-      missingModalOpen = true;
-      missingMinimized = false;
-      missingExtraItems = [];
-      await refreshMissingLogs({ showLoading: true });
-    }
+    async function openManageLogs(tab: "missed" | "category" = "category") {
+          manageTab = tab;
+          missingModalOpen = true;
+          missingMinimized = false;
+          missingExtraItems = [];
+          categoryResetToken++;
+          if (tab === "missed") {
+            await refreshMissingLogs({ showLoading: true });
+          }
+        }
+
+        async function refreshCategoryLogs() {
+                          if (categoryRefreshing) return;
+                          categoryRefreshing = true;
+                          categoryRefreshToken++;
+                          showModalActionStatus("Refreshing category…");
+                          try {
+                          await tick();
+                          // Keep the spinner visible for a beat so a fast re-read doesn't look
+                          // like the button did nothing.
+                          await new Promise((resolve) => setTimeout(resolve, 180));
+                        } finally {
+                          categoryRefreshing = false;
+                          if (missingModalOpen) showModalActionStatus("Refreshed", 1600);
+                        }
+                        }
 
     function minimizeMissingLogs() {
       missingMinimized = true;
@@ -817,9 +899,12 @@
     }
 
     async function closeMissingLogs() {
-      missingModalOpen = false;
-      missingMinimized = false;
-      missingExtraItems = [];
+          if (modalActionTimer) clearTimeout(modalActionTimer);
+          modalActionTimer = null;
+          modalActionStatus = "";
+          missingModalOpen = false;
+          missingMinimized = false;
+          missingExtraItems = [];
       if (missingScanButton) {
         await tick();
         missingScanButton.focus();
@@ -871,41 +956,54 @@
                   }
 
               async function deleteShortLogsNow() {
-                    if (deletingShortLogs) return;
-                    deletingShortLogs = true;
-                    deleteShortLogsError = "";
-                    try {
-                      const result = await invoke<MinFightDeleteResult>("delete_min_fight_logs");
-                      const keptErrors = result.items
-                        .filter((item) => item.kept && item.error)
-                        .map((item) => item.error as string);
-                      if (result.deleted > 0) {
-                        showToast(
-                          `Deleted ${result.deleted} short log${result.deleted === 1 ? "" : "s"}.` +
-                            (keptErrors.length > 0 ? ` ${keptErrors[0]}` : ""),
-                          "success",
-                        );
-                      } else {
-                        deleteShortLogsError =
-                          keptErrors[0] ?? "No short logs were deleted.";
-                      }
-                      await refreshMissingLogs({ showLoading: false });
-                    } catch (e) {
-                      deleteShortLogsError = typeof e === "string" ? e : String(e);
-                    } finally {
-                      deletingShortLogs = false;
-                    }
-                  }
+                                  if (deletingShortLogs) return;
+                                  deletingShortLogs = true;
+                                  deleteShortLogsError = "";
+                                  deleteShortLogsSummary = "";
+                                  deleteShortLogsDetail = "";
+                                  try {
+                                    const result = await invoke<MinFightDeleteResult>("delete_min_fight_logs");
+                                    const referenced = result.items.filter((item) => item.kept && item.error?.startsWith("Referenced by")).length;
+                                    const cleared = result.items.filter((item) => item.kept && item.error === "No longer short; marker cleared.").length;
+                                    const gone = result.items.filter((item) => item.kept && item.error === "File is already gone; marker cleared.").length;
+                                    const otherKept = Math.max(0, result.kept - referenced - cleared - gone);
+                                    const firstFailed = result.items.find((item) => !item.deleted && !item.kept && item.error)?.error ?? "";
+                                    const summary = (result.deleted > 0
+                                                            ? `Deleted ${result.deleted}. Kept ${result.kept}: ${referenced} referenced, ${cleared} no longer short (marker cleared), ${gone} already gone${otherKept ? `, ${otherKept} other` : ""}.`
+                                                            : `Nothing deleted. Kept ${result.kept}: ${referenced} referenced, ${cleared} no longer short (marker cleared), ${gone} already gone${otherKept ? `, ${otherKept} other` : ""}.`) +
+                                                          (cleared > 0
+                                                            ? ` ${cleared} previously hidden long log${cleared === 1 ? "" : "s"} that were actually long are now visible as missed.`
+                                                            : "");
+                                    const detail = firstFailed || (result.deleted === 0
+                                      ? result.items.find((item) => item.kept && item.error && !item.error.startsWith("Referenced by") && item.error !== "No longer short; marker cleared." && item.error !== "File is already gone; marker cleared.")?.error ?? ""
+                                      : "");
+                                    deleteShortLogsSummary = summary;
+                                    deleteShortLogsDetail = detail;
+                                    if (result.deleted > 0) {
+                                      showToast(
+                                                                `${summary}${result.failed > 0 ? ` ${result.failed} failed.` : ""}`,
+                                                                "success",
+                                                              );
+                                    } else {
+                                      deleteShortLogsError = detail;
+                                    }
+                                    await refreshMissingLogs({ showLoading: false });
+                                  } catch (e) {
+                                    deleteShortLogsError = typeof e === "string" ? e : String(e);
+                                  } finally {
+                                    deletingShortLogs = false;
+                                  }
+                                }
 
               function requestDeleteShortLogs() {
                     if (deletingShortLogs || missingBatchActive || missingStarting) return;
                     const count = missingSnapshot?.excludedMinFight ?? 0;
-                    if (count <= 0) return;
-                    openConfirm(
-                      "Delete short logs?",
-                      `${count} log${count === 1 ? "" : "s"} shorter than your min-fight limit will be permanently deleted from the log folder. This cannot be undone.`,
-                      () => deleteShortLogsNow(),
-                    );
+                                        if (count <= 0) return;
+                                        openConfirm(
+                                          "Delete marked logs?",
+                                          `${count} log${count === 1 ? "" : "s"} ${count === 1 ? "is" : "are"} marked as min-fight skips. The app will delete only the ones actually shorter than your ${min_log_seconds}-second limit. Referenced files and longer files will be kept, and stale markers will be cleared. This cannot be undone.`,
+                                          () => deleteShortLogsNow(),
+                                        );
                   }
 
               function requestStartMissingUploads() {
@@ -914,13 +1012,13 @@
                     const ready = missingSnapshot?.readyCount ?? 0;
                     if (missingDeleteMinFight && count > 0) {
                       openConfirm(
-                        "Delete short logs before upload?",
-                        `${count} short log${count === 1 ? "" : "s"} will be permanently deleted from the log folder. ` +
-                          (ready > 0
-                            ? `${ready} ready log${ready === 1 ? "" : "s"} will be uploaded after that.`
-                            : "There are no ready logs to upload."),
-                        () => startMissingUploads(),
-                      );
+                                              "Delete marked logs before upload?",
+                                              `${count} log${count === 1 ? "" : "s"} ${count === 1 ? "is" : "are"} marked as min-fight skips. Only the ones actually shorter than your ${min_log_seconds}-second limit will be deleted; referenced and longer files will be kept, and stale markers will be cleared. ` +
+                                                (ready > 0
+                                                  ? `${ready} ready log${ready === 1 ? "" : "s"} will be uploaded after that.`
+                                                  : "There are no ready logs to upload."),
+                                              () => startMissingUploads(),
+                                            );
                       return;
                     }
                     startMissingUploads();
@@ -1202,11 +1300,35 @@
                 date: "December 2026",
                 notes: [
                   {
+                    category: "👥 Who this update is for",
+                    items: [
+                      { title: "Already on 0.9.0", desc: "The Missing Logs scanner, sequential batch uploads, and Min fight skips are already in your app. The new thing in 0.9.1 is the option to delete short logs instead of skipping them, plus the Delete N now button, and a new Sound card with four built-in sounds, volume, and optional custom MP3/WAV." },
+                                            { title: "Updating from 0.8.9", desc: "The Missing Logs scanner/batch, Min fight skips, and the delete option are all new in 0.9.1. You'll also get one-time data organization, independent Upload Feed cards, clearer delete actions, broader export/import, faster History/settings saves, and the new Sound card." },
+                      { title: "Either way", desc: "The first launch migrates folders, Upload Feed order, deleted-path list, and min-fight skips once. Existing logs, folders, and feed should be unchanged; old JSON files remain as rollback copies. Deleting is opt-in: opening the app or scanning with the delete option unchecked does not delete anything." }
+                    ]
+                  },
+                  {
+                    category: "⚙️ Settings recovery and Manage Logs",
+                    items: [
+                      { title: "Config repair and merge", desc: "If config.json is missing, incomplete, or unreadable, the app backs it up before repair, fills only missing settings from the newest useful backup, and never overwrites values already present. Folders and squad plans are not copied from old JSON because the database is authoritative. If there is no readable config and no usable backup, it uses defaults in memory and leaves the bad file in place." },
+                      { title: "Manage Logs Category tab", desc: "Manage Logs now opens on a read-only Category browser of History and saved folders, grouped by encounter with counts and collapsed by default. It does not upload, delete, or change the queue. Missed Logs still owns scanning, batches, pause/resume, and min-fight deletion." },
+                      { title: "Clearer Refresh/Rescan feedback", desc: "Refresh and Rescan show their busy state and a status line: Refreshing… or Scanning…, then Refreshed or Scanned, or Scan failed. Opening and closing the Manage Logs window now slides the card; reduced-motion users get no movement." }
+                    ]
+                  },
+                  {
                     category: "🗄️ Data organization and Feed independence",
                     items: [
                       { title: "One-time data setup", desc: "After installing 0.9.1, open the app once and let it finish. It may take a little longer than usual on this first open while it copies your existing folders, Upload Feed order, deleted-path list, and min-fight skips into the new storage. This happens once; later launches are normal. Your existing logs, folders, and feed should be unchanged, and the old JSON files are left in place as a rollback copy." },
                       { title: "Feed cards are independent", desc: "The Upload Feed now keeps its own snapshot of each card, so it can still show a log after its History row is removed. If a Feed entry has no matching record, it shows an explicit Missing from History row instead of disappearing. Feed entries are no longer filtered out just because a log is in a Folder or missing from History." },
                       { title: "Clearer delete actions", desc: "Remove from Feed affects only the Feed. Delete from History removes the History row and leaves the file, Feed, and Folders alone. Delete log and file removes the History row and the .evtc/.zevtc file but leaves Feed/Folder entries. Remove from Feed stops the watcher from re-adding the log." }
+                    ]
+                  },
+                  {
+                    category: "🗑️ Delete short logs instead of skipping",
+                    items: [
+                      { title: "Delete option in Missed logs", desc: "When Check min-fight on upload is on, a new checkbox lets you delete logs under the Min fight limit instead of skipping them. With Start missing, longer logs upload normally and short logs are deleted from the log folder. Delete N now deletes the currently hidden short logs immediately, without starting an upload. This is new in 0.9.1." },
+                      { title: "Safety checks", desc: "Short logs are measured with the full log parse, not a quick guess. A log is deleted only when its measured fight time is below your Min fight limit. Files that cannot be parsed, are not regular .evtc/.zevtc files, are referenced by History/Feed/Folder/Session, or are outside the configured log folder are left in place. Deletion is permanent; there is no trash or undo. Skip-only mode is still available." },
+                      { title: "Who gets this", desc: "If you downloaded 0.9.0, this is new in 0.9.1. If you are updating from 0.8.9 to 0.9.1, the Missing Logs scanner/batch, Min fight skips, and this delete option are all new. Upgrading does not turn deletion on by default; you must choose it. Manual uploads are exempt, and if Min fight is 0 the option is disabled." }
                     ]
                   },
                   {
@@ -1217,10 +1339,19 @@
                     ]
                   },
                   {
+                    category: "🔊 Sounds",
+                    items: [
+                      { title: "Built-in sounds and volume", desc: "Four built-in upload sounds (Classic Chime default, Soft Bell, Rising Two-Note, Success Arpeggio) with a 0-100 volume slider (default 70). Preview and uploads use the same volume." },
+                      { title: "Test/Stop and custom sound", desc: "Test/Stop previews the selected sound even when upload sounds are off. Import an MP3/WAV custom sound (5 MB max, 10 seconds max); it is copied into the app config sounds folder and shown by filename, with Replace and Remove." },
+                      { title: "Cooldown, fallback, and scope", desc: "Logs finishing within 250 ms share one sound. If a custom file is missing or cannot be decoded, the app falls back to the selected built-in. Uploads play only on successful completion; failed and On Hold uploads stay silent. Custom audio is local-only and not included in Settings export/import." }
+                    ]
+                  },
+                  {
                     category: "🐞 Fixes",
                     items: [
-                      { title: "Multi-phase duration", desc: "Long logs with multiple phases now use the final combat-end time instead of an earlier phase end, so they are no longer reported as short logs." },
+                      { title: "Multi-phase duration (e.max(e) → e.max(t))", desc: "A bug in the full-scan duration calculation used the current end value instead of the latest one. A 91-second log could be measured as about 10 seconds, so valid long logs could be skipped by Min fight. The app now uses the final combat-end marker and seeks to the start of the file before the full scan. New uploads and missed-log scans use the fixed calculation; the regression test covers a 91s first end marker followed by a 100s later marker." },
                       { title: "Min-fight checks", desc: "Min-fight checks use the full log parse, so valid logs are less likely to be skipped as too short. Short logs are recorded with the measured duration and limit." },
+                      { title: "Unreadable failed logs", desc: "The History Delete Unparseable Failed Logs button now includes logs that could not be read because they were locked, empty, or permission denied. If the file is still locked, the History entry is kept and the cleanup reports the error instead of deleting it." },
                       { title: "Feed and queue polish", desc: "The Feed shows a clear Missing from History panel when needed, filter changes apply reliably, and the upload queue shows the actual skip reason such as Min fight: 7.0s (limit 10s)." }
                     ]
                   },
@@ -2378,9 +2509,38 @@
     function handleFilterChange() {
       filters = { ...filters };
     }
-  let sound_notifications = $state(true);
-  let desktop_notifications = $state(true);
-  let prefersReducedMotion = $state(false);
+    let sound_notifications = $state(true);
+    let sound_id = $state<SoundId>("chime");
+    let sound_volume = $state(70);
+    let custom_sound_path = $state<string | null>(null);
+    let confirm_remove_custom = $state(false);
+    let sound_message = $state("");
+    let desktop_notifications = $state(true);
+    let prefersReducedMotion = $state(false);
+
+    function custom_sound_name(): string {
+      return custom_sound_path?.split(/[\\/]/).pop() ?? "";
+    }
+
+    function sound_settings(): SoundSettings {
+      return {
+        enabled: sound_notifications,
+        soundId: sound_id,
+        volume: Math.max(0, Math.min(100, Math.round(sound_volume))),
+        customSoundPath: custom_sound_path,
+      };
+    }
+
+    const SOUND_IDS: SoundId[] = ["chime", "soft_bell", "rising_two_note", "success_arpeggio"];
+
+    function normalize_sound_id(value: string | undefined | null): SoundId {
+      return SOUND_IDS.includes(value as SoundId) ? (value as SoundId) : "chime";
+    }
+
+    function normalize_custom_path(value: string | undefined | null): string | null {
+      const name = value?.split(/[\\/]/).pop();
+      return name ? name : null;
+    }
   onMount(() => {
       prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     });
@@ -2394,7 +2554,8 @@
   const RAID_BOSSES = new Set([
     // Wing 1 – Spirit Vale
     "valeguardian",
-    "spiritrun", "spiritrace", "spiritwoods",          // pre-event variants
+        "sparrow",
+        "spiritrun", "spiritrace", "spiritwoods",          // pre-event variants
     "gorsevalthemultifarious", "gorseval",
     "sabethathesaboteur", "sabetha",
     // Wing 2 – Salvation Pass
@@ -2507,7 +2668,7 @@
   interface WingDef { name: string; bosses: string[]; }
   const WINGS: WingDef[] = [
     { name: "Wing 1 · Spirit Vale",
-      bosses: ["valeguardian","spiritrun","spiritrace","spiritwoods","gorsevalthemultifarious","gorseval","sabethathesaboteur","sabetha"] },
+          bosses: ["valeguardian", "sparrow", "spiritrun", "spiritrace", "spiritwoods", "gorsevalthemultifarious", "gorseval", "sabethathesaboteur", "sabetha"] },
     { name: "Wing 2 · Salvation Pass",
       bosses: ["slothasor","bandittrio","banditescort","escort","matthiasgabrel","matthias"] },
     { name: "Wing 3 · Stronghold of the Faithful",
@@ -3857,6 +4018,29 @@
   // (Single source of truth — avoids duplicating the boss-classification logic in
   // Rust, which only the frontend has.)
   let allHistory = $state.raw<UploadRecord[]>([]);
+  // Category source: History plus saved Folder/Subfolder logs, deduplicated by
+  // path. History wins when a path exists in both. Feed-only Deleted/Failed
+  // entries are excluded because they carry no parsed encounter metadata.
+  let categoryLogs = $derived.by<UploadRecord[]>(() => {
+      const byPath = new Map<string, UploadRecord>();
+      const add = (log: UploadRecord) => {
+        if (!log?.file_path) return;
+        if (log.status === "Deleted") return;
+        byPath.set(normalizeManageLogPath(log.file_path), log);
+      };
+      for (const session of sessions) {
+        for (const log of session.logs ?? []) add(log);
+        for (const subfolder of session.subfolders ?? []) {
+          for (const log of subfolder.logs ?? []) add(log);
+        }
+      }
+      for (const log of allHistory) add(log);
+      return [...byPath.values()];
+    });
+  let categoryTree = $derived.by<CategoryNode[]>(() => {
+    void categoryRefreshToken;
+    return buildCategoryTree(categoryLogs);
+  });
   // Auto-retry On Hold logs on startup if dps.report is already online
   $effect(() => {
     if (allHistory.length > 0 && dpsReportStatus === "online") {
@@ -4646,6 +4830,11 @@
   // URL (no valid report to keep) and the error says EI or dps.report could not
   // parse/reject the file. Rate limits, server outages, offline/network errors,
   // locked files and auth failures are retryable and stay in History.
+  //
+  // "Could not read file (locked or empty)" is different: the upload never
+  // reached the server, so there is no report link and nothing to retry. The
+  // file may still be locked or permission-denied, but delete_history_logs_and_files
+  // restores the History entry if the file cannot be removed.
   function isUnparseableFailedLog(log: UploadRecord): boolean {
     if (log.status !== "Failed") return false;
     if (log.url) return false;
@@ -4658,7 +4847,10 @@
       return false;
     }
 
-    const text = `${log.error_msg ?? ""} ${diag.likely_cause ?? ""}`.toLowerCase();
+    const text = `${log.error_msg ?? ""} ${diag.likely_cause ?? ""} ${diag.file_read_error ?? ""}`.toLowerCase();
+
+    if (/could not read file|file could not be read|locked or empty/i.test(text)) return true;
+
     if (/rate\s*limit|too many requests|server (is )?down|service (is )?unavailable|network error|offline|timeout|timed out|temporarily|try again|connection (refused|reset)|locked|in use|permission denied|access denied/i.test(text)) {
       return false;
     }
@@ -4728,7 +4920,7 @@
           const paths = targets.map((t) => t.file_path);
           openConfirm(
             "Delete unparseable failed logs?",
-            `${targets.length} failed log(s) that EI/dps.report could not parse or reject will be removed from History and their log files deleted from disk. Logs with report links or retryable errors are not included. This cannot be undone.`,
+            `${targets.length} failed log(s) that EI/dps.report could not parse or reject will be removed from History and their log files deleted from disk. This includes logs that could not be read because they were locked, empty, or permission denied. Logs with report links or other retryable errors are not included. This cannot be undone.`,
             async () => {
               try {
                 const result = await invoke("delete_history_logs_and_files", {
@@ -4809,114 +5001,510 @@
     }
 
     function missingFeedRecord(filePath: string): UploadRecord {
-      const name = filePath.split(/[\\/]/).pop() || filePath;
-      return {
-        file_name: name,
-        file_path: filePath,
-        timestamp: "",
-        status: "Missing",
-        missing_from_history: true,
-      };
-    }
+              const name = filePath.split(/[\\/]/).pop() || filePath;
+              return {
+                file_name: name,
+                file_path: filePath,
+                timestamp: "",
+                status: "Missing",
+                missing_from_history: true,
+              };
+            }
 
-    // Rebuild the Feed from persisted snapshots. No History/Folder lookup:
-    // each entry carries its own record, and a missing snapshot is explicit.
-    async function reseedFeed() {
-      let entries: FeedEntry[] = [];
-      try {
-        entries = (await invoke("get_feed_entries")) as FeedEntry[];
-      } catch (err) {
-        console.error("Failed to load feed order:", err);
-        return;
-      }
-      if (entries.length === 0) return;
-      const reseeded = entries
-        .map((entry) => entry.record ?? missingFeedRecord(entry.filePath))
-        .filter((log) => !!log.file_path);
-      // Cap to MAX_FEED_LOGS to match the live-feed bound.
-      uploads = reseeded.slice(0, MAX_FEED_LOGS);
-    }
+            async function reseedFeed() {
+              let entries: FeedEntry[] = [];
+              try {
+                entries = (await invoke("get_feed_entries")) as FeedEntry[];
+              } catch (err) {
+                console.error("Failed to load feed order:", err);
+                return;
+              }
+              if (entries.length === 0) return;
+              const reseeded = entries
+                .map((entry) => entry.record ?? missingFeedRecord(entry.filePath))
+                .filter((log) => !!log.file_path);
+              uploads = reseeded.slice(0, MAX_FEED_LOGS);
+            }
 
-  let groupedFeed = $derived.by(() => {
-    const items: FeedItem[] = [];
-    // Only resolved logs (with boss_name and non-resolving status) go into the feed groups.
-        // Resolving logs (including Processing/Duplicate) live only in the floating stepper,
-        // so a log is never shown twice while it is still working on the report.
-        const resolvedLogs = filteredUploads.filter(l => !isResolvingLog(l) && l.boss_name);
-    const onHoldLogs = resolvedLogs.filter(l => l.status === "On Hold");
-    const otherLogs = resolvedLogs.filter(l => l.status !== "On Hold");
-    // Create a dedicated "On Hold uploads" group
-    if (onHoldLogs.length > 0) {
-      items.push({ kind: "wing", wingIdx: -1, wingName: "On Hold uploads", bossBuckets: [{ bossKey: "on-hold", bossName: "On Hold", logs: onHoldLogs }] });
-    }
-    const wingBuckets = new Map<number, Map<string, { bossName: string; logs: UploadRecord[] }>>();
-    for (const log of otherLogs) {
-      if (getEncounterType(log.boss_name, log.num_players, log.is_convergence) !== "raid") continue;
-      const c = clean(log.boss_name);
-      const wi = BOSS_TO_WING[c] ?? 999;
-      if (!wingBuckets.has(wi)) wingBuckets.set(wi, new Map());
-      const bm = wingBuckets.get(wi)!;
-      if (!bm.has(c)) bm.set(c, { bossName: log.boss_name ?? c, logs: [] });
-      bm.get(c)!.logs.push(log);
-    }
-    const sortedWings = [...wingBuckets.keys()].sort((a, b) => a - b);
-    for (const wi of sortedWings) {
-      const bm = wingBuckets.get(wi)!;
-      const wingName = wi < WINGS.length ? WINGS[wi].name : `Wing ${wi + 1}`;
-      const orderedBossKeys = wi < WINGS.length
-        ? WINGS[wi].bosses.filter(b => bm.has(b))
-        : [...bm.keys()];
-      for (const k of bm.keys()) {
-        if (!orderedBossKeys.includes(k)) orderedBossKeys.push(k);
-      }
-      const bossBuckets = orderedBossKeys.map(bk => ({ bossKey: bk, bossName: bm.get(bk)!.bossName, logs: bm.get(bk)!.logs }));
-      items.push({ kind: "wing", wingIdx: wi, wingName, bossBuckets });
-    }
-    const catBuckets = new Map<string, Map<string, { bossName: string; logs: UploadRecord[] }>>();
-    for (const log of otherLogs) {
-      if (getEncounterType(log.boss_name, log.num_players, log.is_convergence) === "raid") continue;
-      const c = clean(log.boss_name);
-      const frac = getFractalName(log.boss_name, log.num_players);
-      // STRIKE_REGISTRY is authoritative for grouping (see feed-site note above).
-      const storyInst = getStoryInstance(log.boss_name, log);
-      let catName = storyInst ? "Personal Story" : (STRIKE_REGISTRY[c]?.expansion ?? (frac ? frac : (BOSS_CATEGORIES[c] ?? (log.is_wvw ? "World vs World" : "Other Strikes"))));
-      if (getEncounterType(log.boss_name, log.num_players, log.is_convergence) === "convergence") {
-        if (["greer", "greerthebightbringer", "greertheblightbringer", "decima", "decimathestormsinger", "ura", "urathesteamshrieker"].includes(c)) {
-          catName = "Convergence: Mount Balrior";
-        } else if (c === "vloxx") {
-          catName = "Nexus of Eternity Convergence CM";
-        } else {
-          catName = "Convergence: Outer Nayos";
+        // ─── Manage Logs / Category tree ───────────────────────────────────────
+        // The tree is built from History + Folder logs using the app's existing
+        // encounter classifiers. Counts are subtree-inclusive; the CategoryTree
+        // component only handles expansion state and rendering.
+        interface CategoryAccum {
+                  node: CategoryNode;
+                  kind: CategoryNode["kind"];
+                  name: string;
+                  section?: string;
+                  expansion?: string;
+                  children: Map<string, CategoryAccum>;
+                  logs: UploadRecord[];
+                  order: number;
+                }
+
+        const CATEGORY_SECTION_ORDER: Record<string, number> = {
+          "Raids": 0,
+          "Strikes": 1,
+          "Fractals": 2,
+          "Special Forces Training Area": 3,
+          "World vs World": 4,
+          "Wintersday": 5,
+          "Personal Story": 6,
+          "Convergences": 7,
+          "Other Encounters": 8,
+        };
+
+        const CATEGORY_EXPANSION_ORDER: Record<string, number> = {
+                  "Icebrood Saga": 0,
+                  "End of Dragons": 1,
+                  "Secrets of the Obscure": 2,
+                  "Visions of Eternity": 3,
+                  "Heart of Thorns": 4,
+                  "Path of Fire": 5,
+                  "Other Encounters": 6,
+                  "Janthir Wild": 7,
+                };
+
+        const FRACTAL_ENCOUNTER_ORDER: Record<string, number> = {
+          "Nightmare": 0,
+          "Shattered Observatory": 1,
+          "Sunqua Peak": 2,
+          "Silent Surf": 3,
+          "Lonely Tower": 4,
+          "Mai Trin Boss": 5,
+          "Aetherblade": 6,
+          "Aquatic Ruins": 7,
+          "Cliffside": 8,
+          "Deepstone": 9,
+          "Molten Boss / Molten Furnace": 10,
+          "Chaos": 11,
+          "Siren's Reef": 12,
+          "Snowblind": 13,
+          "Solid Ocean": 14,
+          "Swampland": 15,
+          "Thaumanova Reactor": 16,
+          "Twilight Oasis": 17,
+          "Urban Battleground": 18,
+          "Volcanic": 19,
+          "Uncategorized": 20,
+          "Dredgehaunt Cliffs": 21,
+          "Kinfall Fractal": 22,
+        };
+
+        const STORY_ENCOUNTER_ORDER: Record<string, number> = {
+          "The Snaff Prize": 0,
+          "Taking Credit Back": 1,
+          "A Sparkling Rescue": 2,
+          "Stand By Your Krewe": 3,
+          "Here, There, Everywhere": 4,
+        };
+
+        const STRIKE_ENCOUNTER_ORDER: Record<string, number> = {
+          "Shiverpeak Pass": 0,
+          "Cold War": 1,
+          "Icebrood Construct": 2,
+          "Voice of the Fallen": 3,
+          "Claw of the Fallen": 4,
+          "Voice and Claw of the Fallen": 5,
+          "Kodan Brothers": 6,
+          "Fraenir of Jormag": 7,
+          "Boneskinner": 8,
+          "Whisper of Jormag": 9,
+          "Aetherblade Hideout": 10,
+          "Xunlai Jade Junkyard": 11,
+          "Kaineng Overlook": 12,
+          "Harvest Temple": 13,
+          "Old Lion's Court": 14,
+          "Cosmic Observatory": 15,
+          "Temple of Febe": 16,
+          "Guardian's Glade": 17,
+          "Nexus of Eternity": 18,
+        };
+
+        const STRIKE_BOSS_ORDER: Record<string, string[]> = {
+          "Aetherblade Hideout": ["captainmaitrin"],
+          "Xunlai Jade Junkyard": ["ankka"],
+          "Kaineng Overlook": ["ministerli"],
+          "Harvest Temple": ["dragonvoid"],
+          "Old Lion's Court": ["oldlionscourt"],
+          "Cosmic Observatory": ["dagda"],
+          "Temple of Febe": ["cerus"],
+          "Guardian's Glade": ["kela"],
+          "Nexus of Eternity": ["vloxx"],
+          "Secret Lair of the Snowmen": ["freezie"],
+          "Kitty Golem": ["standardkittygolem", "kittygolem", "golem"],
+        };
+
+        function categorySectionChildKind(section: string): "expansion" | "encounter" {
+          return section === "Raids" || section === "Strikes" || section === "Convergences"
+            ? "expansion"
+            : "encounter";
         }
+
+        function categoryEncounterOrder(parent: CategoryAccum, name: string): number {
+          if (parent.kind === "section") {
+            switch (parent.name) {
+              case "Fractals":
+                return FRACTAL_ENCOUNTER_ORDER[name] ?? 99;
+              case "Special Forces Training Area":
+                return name === "Kitty Golem" ? 0 : 99;
+              case "World vs World":
+                return name === "World vs World" ? 0 : 99;
+              case "Wintersday":
+                return name === "Secret Lair of the Snowmen" ? 0 : 99;
+              case "Personal Story":
+                return STORY_ENCOUNTER_ORDER[name] ?? 99;
+              default:
+                return 99;
+            }
+          }
+          if (parent.kind === "expansion") {
+            if (parent.section === "Raids") {
+              const wingIndex = WINGS.findIndex((w) => w.name === name);
+              return wingIndex >= 0 ? wingIndex : 99;
+            }
+            if (parent.section === "Strikes") {
+              return STRIKE_ENCOUNTER_ORDER[name] ?? 99;
+            }
+            if (parent.section === "Convergences") {
+              const isJanthir = name.startsWith("Janthir");
+              const isCm = name.includes("CM");
+              return (isJanthir ? 0 : 1) * 10 + (isCm ? 1 : 0);
+            }
+          }
+          return 99;
+        }
+
+        function categoryBossOrder(
+          parent: CategoryAccum,
+          aName: string,
+          bName: string,
+          aOrder: number,
+          bOrder: number,
+        ): number {
+          if (parent.kind !== "encounter") return aOrder - bOrder;
+          if (parent.section === "Raids") {
+            const wingIndex = WINGS.findIndex((w) => w.name === parent.name);
+            if (wingIndex >= 0) {
+              const bosses = WINGS[wingIndex].bosses;
+              const ia = bosses.indexOf(clean(aName));
+              const ib = bosses.indexOf(clean(bName));
+              if (ia >= 0 && ib >= 0) return ia - ib;
+              if (ia >= 0) return -1;
+              if (ib >= 0) return 1;
+            }
+          }
+          if (parent.section === "Strikes") {
+            const order = STRIKE_BOSS_ORDER[parent.name];
+            if (order) {
+              const ia = order.indexOf(clean(aName));
+              const ib = order.indexOf(clean(bName));
+              if (ia >= 0 && ib >= 0) return ia - ib;
+              if (ia >= 0) return -1;
+              if (ib >= 0) return 1;
+            }
+          }
+          return aOrder - bOrder;
+        }
+
+        function wingSortIndex(name: string): number {
+            const exact = WINGS.findIndex((w) => w.name === name);
+            if (exact >= 0) return exact;
+            const match = /^Wing\s+(\d+)/i.exec(name);
+            return match ? Number(match[1]) - 1 : 99;
+          }
+
+          function compareCategoryNodes(
+            a: CategoryNode,
+            b: CategoryNode,
+            parent: CategoryAccum,
+          ): number {
+            if (parent.kind === "section") {
+              if (parent.name === "Raids") {
+                const ia = wingSortIndex(a.name);
+                const ib = wingSortIndex(b.name);
+                return ia - ib || a.order - b.order;
+              }
+                    if (categorySectionChildKind(parent.name) === "expansion") {
+              const ea = CATEGORY_EXPANSION_ORDER[a.expansion ?? a.name] ?? 99;
+              const eb = CATEGORY_EXPANSION_ORDER[b.expansion ?? b.name] ?? 99;
+              return ea - eb || a.order - b.order;
+            }
+            const oa = categoryEncounterOrder(parent, a.name);
+            const ob = categoryEncounterOrder(parent, b.name);
+            return oa - ob || a.order - b.order;
+          }
+          if (parent.kind === "expansion") {
+            const oa = categoryEncounterOrder(parent, a.name);
+            const ob = categoryEncounterOrder(parent, b.name);
+            return oa - ob || a.order - b.order;
+          }
+          if (parent.kind === "encounter") {
+            return categoryBossOrder(parent, a.name, b.name, a.order, b.order);
+          }
+          return a.order - b.order;
+        }
+
+        function sortCategoryAccum(acc: CategoryAccum): void {
+          const children = [...acc.children.values()];
+          children.sort((a, b) => compareCategoryNodes(a.node, b.node, acc));
+          for (const child of children) sortCategoryAccum(child);
+          acc.node.children = children.map((child) => child.node);
+        }
+
+        function finalizeCategoryAccum(acc: CategoryAccum): CategoryNode {
+                  sortCategoryAccum(acc);
+                  const children = Array.from(acc.children.values());
+                  children.forEach(finalizeCategoryAccum);
+                  acc.node.children = children.map((child) => child.node);
+                  acc.node.directCount = acc.logs.length;
+                  acc.node.count = acc.node.directCount + children.reduce((sum, child: CategoryAccum) => sum + child.node.count, 0);
+                  if (acc.node.kind === "boss") acc.node.logs = acc.logs as CategoryLog[];
+                  else acc.node.logs = undefined;
+                  return acc.node;
+                }
+
+                function categoryLogPlace(log: UploadRecord): {
+                  section: string;
+                  expansion: string;
+                  encounter: string;
+                  boss: string;
+                } {
+                  const boss = log.boss_name?.trim() || "Unknown";
+                  const c = clean(boss);
+                  const type = getEncounterType(log.boss_name, log.num_players, log.is_convergence);
+                  const wing = WINGS[BOSS_TO_WING[c]]?.name ?? "Raids";
+                                    if (type === "raid") {
+                                      return { section: "Raids", expansion: wing, encounter: "", boss };
+                                    }
+
+          if (type === "fractal") {
+            const fractal = getFractalName(log.boss_name, log.num_players) || "Fractal";
+            return { section: "Fractals", expansion: "", encounter: fractal, boss };
+          }
+
+          if (log.is_convergence) {
+            const nonRaid = getNonRaidCategory(log.boss_name ?? "", true, log.is_cm);
+            const isJanthir = nonRaid.exp.startsWith("Janthir");
+            const expansion = isJanthir ? "Janthir Wild" : "Secrets of the Obscure";
+            const mode = nonRaid.exp.includes("CM") ? "CM" : "NM";
+            return {
+              section: "Convergences",
+              expansion,
+              encounter: `${expansion} ${mode} Convergences`,
+              boss,
+            };
+          }
+
+          if (log.is_wvw) {
+            return { section: "World vs World", expansion: "", encounter: "World vs World", boss };
+          }
+
+          const strike = STRIKE_REGISTRY[c];
+          if (strike) {
+            if (strike.expansion === "Special Forces Training Area") {
+              return { section: "Special Forces Training Area", expansion: "", encounter: strike.strike, boss: strike.boss };
+            }
+            if (strike.expansion === "Wintersday") {
+              return { section: "Wintersday", expansion: "", encounter: strike.strike, boss: strike.boss };
+            }
+            if (strike.expansion === "Personal Story" || log.is_story) {
+              return { section: "Personal Story", expansion: "", encounter: strike.strike, boss: strike.boss };
+            }
+            return { section: "Strikes", expansion: strike.expansion, encounter: strike.strike, boss: strike.boss };
+          }
+
+          if (log.is_story) {
+            const instance = getStoryInstance(log.boss_name ?? "", log) ?? boss;
+            return { section: "Personal Story", expansion: "", encounter: instance, boss };
+          }
+
+          const nonRaid = getNonRaidCategory(log.boss_name ?? "", false, log.is_cm);
+          return {
+            section: "Strikes",
+            expansion: nonRaid.exp,
+            encounter: nonRaid.cat,
+            boss,
+          };
+        }
+
+function buildCategoryTree(logs: UploadRecord[]): CategoryNode[] {
+  const roots = new Map<string, CategoryAccum>();
+  let orderCounter = 0;
+
+  const getAccum = (
+    nodes: Map<string, CategoryAccum>,
+    key: string,
+    name: string,
+    kind: CategoryNode["kind"],
+    section?: string,
+    expansion?: string,
+    icon?: string,
+  ): CategoryAccum => {
+    let acc = nodes.get(key);
+    if (!acc) {
+      const order = ++orderCounter;
+      acc = {
+        kind,
+        name,
+        section,
+        expansion,
+        node: {
+          key,
+          name,
+          kind,
+          section,
+          expansion,
+          icon,
+          count: 0,
+          directCount: 0,
+          children: [],
+          order,
+        },
+        children: new Map(),
+        logs: [],
+        order,
+      };
+      nodes.set(key, acc);
+    }
+    return acc;
+  };
+
+  const addLog = (log: UploadRecord) => {
+    const place = categoryLogPlace(log);
+    const sectionAcc = getAccum(
+      roots,
+      `section:${place.section}`,
+      place.section,
+      "section",
+      place.section,
+      undefined,
+      iconForSection(place.section),
+    );
+    let nodes = sectionAcc.children;
+
+                if (place.expansion) {
+                  const expansionAcc = getAccum(
+                    nodes,
+                    `expansion:${place.expansion}`,
+                    place.expansion,
+                    "expansion",
+                    place.section,
+                    place.expansion,
+                    iconForExpansion(place.expansion),
+                  );
+                  nodes = expansionAcc.children;
+                                    if (place.section === "Raids" && place.expansion) {
+                                      const wingIndex = wingSortIndex(place.expansion);
+                                      if (wingIndex < 99) expansionAcc.order = wingIndex;
+                                    }
+                                  }
+
+                if (place.encounter) {
+                  const encounterAcc = getAccum(
+                    nodes,
+                    `encounter:${place.encounter}`,
+                    place.encounter,
+                    "encounter",
+                    place.section,
+                    place.expansion,
+                  );
+                  nodes = encounterAcc.children;
+                }
+
+                const bossAcc = getAccum(
+      nodes,
+      `boss:${place.boss}`,
+      place.boss,
+      "boss",
+      place.section,
+      place.expansion,
+    );
+    bossAcc.logs.push(log);
+  };
+
+  for (const log of logs) addLog(log);
+  const rootAccs = [...roots.values()];
+  rootAccs.sort(
+    (a, b) =>
+      (CATEGORY_SECTION_ORDER[a.name] ?? 99) - (CATEGORY_SECTION_ORDER[b.name] ?? 99) ||
+      a.order - b.order,
+  );
+  rootAccs.forEach(sortCategoryAccum);
+  return rootAccs.map(finalizeCategoryAccum);
+}
+
+let groupedFeed = $derived.by(() => {
+  const items: FeedItem[] = [];
+  const resolvedLogs = filteredUploads.filter((l) => !isResolvingLog(l) && l.boss_name);
+  const onHoldLogs = resolvedLogs.filter((l) => l.status === "On Hold");
+  const otherLogs = resolvedLogs.filter((l) => l.status !== "On Hold");
+  if (onHoldLogs.length > 0) {
+    items.push({ kind: "wing", wingIdx: -1, wingName: "On Hold uploads", bossBuckets: [{ bossKey: "on-hold", bossName: "On Hold", logs: onHoldLogs }] });
+  }
+  const wingBuckets = new Map<number, Map<string, { bossName: string; logs: UploadRecord[] }>>();
+  for (const log of otherLogs) {
+    if (getEncounterType(log.boss_name, log.num_players, log.is_convergence) !== "raid") continue;
+    const c = clean(log.boss_name);
+    const wi = BOSS_TO_WING[c] ?? 999;
+    if (!wingBuckets.has(wi)) wingBuckets.set(wi, new Map());
+    const bm = wingBuckets.get(wi)!;
+    if (!bm.has(c)) bm.set(c, { bossName: log.boss_name ?? c, logs: [] });
+    bm.get(c)!.logs.push(log);
+  }
+  const sortedWings = [...wingBuckets.keys()].sort((a, b) => a - b);
+  for (const wi of sortedWings) {
+    const bm = wingBuckets.get(wi)!;
+    const wingName = wi < WINGS.length ? WINGS[wi].name : `Wing ${wi + 1}`;
+    const orderedBossKeys = wi < WINGS.length
+      ? WINGS[wi].bosses.filter((b) => bm.has(b))
+      : [...bm.keys()];
+    for (const k of bm.keys()) {
+      if (!orderedBossKeys.includes(k)) orderedBossKeys.push(k);
+    }
+    const bossBuckets = orderedBossKeys.map((bk) => ({ bossKey: bk, bossName: bm.get(bk)!.bossName, logs: bm.get(bk)!.logs }));
+    items.push({ kind: "wing", wingIdx: wi, wingName, bossBuckets });
+  }
+  const catBuckets = new Map<string, Map<string, { bossName: string; logs: UploadRecord[] }>>();
+  for (const log of otherLogs) {
+    if (getEncounterType(log.boss_name, log.num_players, log.is_convergence) === "raid") continue;
+    const c = clean(log.boss_name);
+    const frac = getFractalName(log.boss_name, log.num_players);
+    const storyInst = getStoryInstance(log.boss_name, log);
+    let catName = storyInst
+      ? "Personal Story"
+      : (STRIKE_REGISTRY[c]?.expansion ?? (frac ? frac : (BOSS_CATEGORIES[c] ?? (log.is_wvw ? "World vs World" : "Other Strikes"))));
+    if (getEncounterType(log.boss_name, log.num_players, log.is_convergence) === "convergence") {
+      if (["greer", "greerthebightbringer", "greertheblightbringer", "decima", "decimathestormsinger", "ura", "urathesteamshrieker"].includes(c)) {
+        catName = "Convergence: Mount Balrior";
+      } else if (c === "vloxx") {
+        catName = "Nexus of Eternity Convergence CM";
+      } else {
+        catName = "Convergence: Outer Nayos";
       }
-      if (!catBuckets.has(catName)) catBuckets.set(catName, new Map());
-      const bm = catBuckets.get(catName)!;
-      const strikeKey = storyInst ?? (STRIKE_REGISTRY[c]?.strike ?? getBossDisplayName(log.boss_name));
-      // Sub-header = canonical strike name (e.g. "Aetherblade Hideout"), never the
-      // fractal/boss alias (e.g. "Mai Trin Boss") that dps.report sometimes sends.
-      const headerName = storyInst || frac || (STRIKE_REGISTRY[c]?.strike ?? getBossDisplayName(log.boss_name));
-      if (!bm.has(strikeKey)) bm.set(strikeKey, { bossName: headerName, logs: [] });
-      bm.get(strikeKey)!.logs.push(log);
     }
-    for (const [catName, bm] of catBuckets) {
-      const bossBuckets = [...bm.entries()].map(([bk, v]): { bossKey: string; bossName: string; logs: UploadRecord[] } => ({ bossKey: bk, bossName: v.bossName, logs: v.logs }));
-      items.push({ kind: "group", bossName: catName, bossBuckets, logs: bossBuckets.flatMap((b) => b.logs) });
-    }
-    return items;
-  });
+    if (!catBuckets.has(catName)) catBuckets.set(catName, new Map());
+    const bm = catBuckets.get(catName)!;
+    const strikeKey = storyInst ?? (STRIKE_REGISTRY[c]?.strike ?? getBossDisplayName(log.boss_name));
+    const headerName = storyInst || frac || (STRIKE_REGISTRY[c]?.strike ?? getBossDisplayName(log.boss_name));
+    if (!bm.has(strikeKey)) bm.set(strikeKey, { bossName: headerName, logs: [] });
+    bm.get(strikeKey)!.logs.push(log);
+  }
+  for (const [catName, bm] of catBuckets) {
+    const bossBuckets = [...bm.entries()].map(([bk, v]): { bossKey: string; bossName: string; logs: UploadRecord[] } => ({ bossKey: bk, bossName: v.bossName, logs: v.logs }));
+    items.push({ kind: "group", bossName: catName, bossBuckets, logs: bossBuckets.flatMap((b) => b.logs) });
+  }
+  return items;
+});
 
   // Only genuinely resolving logs belong in the floating stepper. Completed
-    // logs must leave the stepper immediately; keeping them here (with full
-    // action buttons) is what made finished logs pile up in the stepper view.
-    let uploadingLogs = $derived(filteredUploads.filter((l) => isResolvingLog(l)));
+  // logs must leave the stepper immediately; keeping them here (with full
+  // action buttons) is what made finished logs pile up in the stepper view.
+  let uploadingLogs = $derived(filteredUploads.filter((l) => isResolvingLog(l)));
   let visibleUploads = $derived(showAllUploads ? uploadingLogs : uploadingLogs.slice(0, 2));
   let hiddenUploadCount = $derived(uploadingLogs.length > 2 ? uploadingLogs.length - 2 : 0);
-
-
-  // ─── Modal/Troubleshoot State ─────────────────────────────────────────
-  let showTroubleshoot = $state<Record<string, boolean>>({});
-  let modalWingCollapsed = $state<Record<number, boolean>>({});
-  let modalBossCollapsed = $state<Record<string, boolean>>({});
+    let showTroubleshoot = $state<Record<string, boolean>>({});
+    let modalWingCollapsed = $state<Record<number, boolean>>({});
+    let modalBossCollapsed = $state<Record<string, boolean>>({});
   let modalCategoryCollapsed = $state<Record<string, boolean>>({});
   let copiedDiagPath = $state<string | null>(null);
   let savedDiagPath = $state<string | null>(null);
@@ -5401,7 +5989,7 @@
           }
         }
         if (r.status === "Completed" && !wasCompleted) {
-                  playSuccessSound();
+                  void soundEngine.playUpload(sound_settings());
                   showDesktopNotification(r);
                 }
               });
@@ -5591,43 +6179,70 @@
     }
   }
 
-  // A single shared AudioContext for the app lifetime. Creating a new one per
-  // upload leaks contexts (browsers cap them ~6) and eventually silences the chime.
-  let audioCtx: AudioContext | null = null;
+  async function test_sound(): Promise<void> {
+    sound_message = "";
+    const result = await soundEngine.playPreview(sound_settings());
+    if (!result.ok) {
+      sound_message = result.error ?? "The selected sound could not be played.";
+    }
+  }
 
-  function playSuccessSound() {
-    if (!sound_notifications) return;
+  function stop_sound(): void {
+    soundEngine.stop();
+    sound_message = "";
+  }
+
+  async function import_custom_sound(): Promise<void> {
+    sound_message = "";
+    confirm_remove_custom = false;
+    const previous = custom_sound_path;
     try {
-      const AC = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AC) return;
-      if (!audioCtx || audioCtx.state === "closed") audioCtx = new AC();
-      const ctx = audioCtx;
-      if (ctx.state === "suspended") void ctx.resume();
-      
-      const playNote = (freq: number, start: number, duration: number) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        
-        osc.type = "sine"; 
-        osc.frequency.setValueAtTime(freq, start);
-        osc.frequency.exponentialRampToValueAtTime(freq * 1.3, start + duration);
-        
-        gain.gain.setValueAtTime(0.12, start);
-        gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
-        
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        
-        osc.start(start);
-        osc.stop(start + duration);
-      };
-      
-      const now = ctx.currentTime;
-      playNote(523.25, now, 0.15); // C5
-      playNote(659.25, now + 0.08, 0.20); // E5
-      playNote(783.99, now + 0.15, 0.28); // G5
+      const info = await invoke<{ fileName: string; sizeBytes: number }>("pick_custom_sound");
+      custom_sound_path = info.fileName;
+      await persistConfig();
+
+      const result = await soundEngine.playPreview(sound_settings());
+      if (!result.ok) {
+        custom_sound_path = previous;
+        await persistConfig();
+        try {
+          await invoke("delete_custom_sound", { fileName: info.fileName });
+        } catch {
+          // The setting was reverted; a leftover file is harmless.
+        }
+        sound_message = result.error ?? "That file could not be used as a sound.";
+        return;
+      }
+
+      if (previous && previous !== info.fileName) {
+        try {
+          await invoke("delete_custom_sound", { fileName: previous });
+        } catch {
+          // The new sound is active; an old orphan will not be used.
+        }
+      }
+      sound_message = `Custom sound imported: ${info.fileName}`;
     } catch (e) {
-      console.error("Failed to play sound:", e);
+      sound_message = `Could not import the custom sound: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+
+  async function remove_custom_sound(): Promise<void> {
+    if (!custom_sound_path) return;
+    if (!confirm_remove_custom) {
+      confirm_remove_custom = true;
+      sound_message = "Click Yes, remove to delete the custom sound.";
+      return;
+    }
+    confirm_remove_custom = false;
+    const fileName = custom_sound_path;
+    custom_sound_path = null;
+    await persistConfig();
+    try {
+      await invoke("delete_custom_sound", { fileName });
+      sound_message = "Custom sound removed.";
+    } catch (e) {
+      sound_message = `Custom sound removed from settings, but the file could not be deleted: ${e instanceof Error ? e.message : String(e)}`;
     }
   }
 
@@ -5818,6 +6433,9 @@
           auto_upload,
           autostart,
           sound_notifications,
+          upload_sound_id: sound_id,
+          upload_sound_volume: sound_volume,
+          upload_custom_sound_path: custom_sound_path,
           desktop_notifications,
           wingman_enabled,
           wingman_account: wingman_accounts.length ? wingman_accounts[0] : wingman_account,
@@ -6186,7 +6804,12 @@ async function testWebhook(wh: any) {
       auto_upload = config.auto_upload;
       autostart = config.autostart;
       sound_notifications = config.sound_notifications ?? true;
-      desktop_notifications = config.desktop_notifications ?? true;
+            sound_id = normalize_sound_id(config.upload_sound_id);
+            sound_volume = Number.isFinite(Number(config.upload_sound_volume))
+              ? Math.max(0, Math.min(100, Math.round(Number(config.upload_sound_volume))))
+              : 70;
+            custom_sound_path = normalize_custom_path(config.upload_custom_sound_path);
+            desktop_notifications = config.desktop_notifications ?? true;
       wingman_enabled = config.wingman_enabled ?? false;
       if (!wingman_enabled) { wingmanQueue = []; wingmanQueueRunning = false; wingmanDrawerOpen = false; }
       wingman_account = config.wingman_account ?? "";
@@ -6254,7 +6877,8 @@ async function testWebhook(wh: any) {
   $effect(() => {
     // touch every persisted setting so the effect re-runs on any change.
     logs_directory; dps_report_token; discord_webhook;
-    auto_upload; autostart; sound_notifications; desktop_notifications;
+    auto_upload; autostart; sound_notifications; sound_id; sound_volume;
+    custom_sound_path; desktop_notifications;
     wingman_enabled; wingman_account; use_backup_dps; max_concurrent_uploads;
     watch_stability_delay_ms; watch_poll_interval_ms; max_upload_retries; min_log_seconds;
     reduce_motion; hide_on_startup; wvw_enabled; accent; compact_mode;
@@ -6288,6 +6912,9 @@ async function testWebhook(wh: any) {
           auto_upload,
           autostart,
           sound_notifications,
+          upload_sound_id: sound_id,
+          upload_sound_volume: sound_volume,
+          upload_custom_sound_path: custom_sound_path,
           desktop_notifications,
           sessions: $state.snapshot(sessions),
           wingman_enabled,
@@ -7945,15 +8572,15 @@ async function testWebhook(wh: any) {
         <div style="display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap;">
                   <button
                     bind:this={missingScanButton}
-                    class="action-btn missing-scan-btn"
-                    onclick={openMissingLogs}
-                    title="Scan the log folder for logs that have not been uploaded"
-                  >
-                    <i class="fa-solid fa-magnifying-glass" style="margin-right: 4px;"></i>
-                    Scan Missing Logs
-                    {#if missingBadgeVisible}
-                                          <span class="missing-count-badge">{missingBadgeLabel}</span>
-                                        {/if}
+                                        class="action-btn missing-scan-btn"
+                                        onclick={() => openManageLogs("category")}
+                                        title="Manage logs and folders"
+                                      >
+                                        <i class="fa-solid fa-layer-group" style="margin-right: 4px;"></i>
+                                        Manage Logs
+                                        {#if missingBadgeVisible}
+                                                              <span class="missing-count-badge">{missingBadgeLabel}</span>
+                                                            {/if}
                   </button>
                   <button class="action-btn btn-delete" onclick={() => copyAllLinks(filteredUploads)} title="Copy every uploaded link in this view">
             <i class="fa-solid fa-copy" style="margin-right: 4px;"></i> Copy All Links
@@ -8799,10 +9426,6 @@ async function testWebhook(wh: any) {
               <label for="autostart">Start App Automatically on Windows Boot</label>
             </div>
             <div class="form-checkbox">
-              <input id="sound-notif" type="checkbox" bind:checked={sound_notifications}/>
-              <label for="sound-notif">Enable Sound Chime on Success</label>
-            </div>
-            <div class="form-checkbox">
               <input id="desktop-notif" type="checkbox" bind:checked={desktop_notifications}/>
               <label for="desktop-notif">Show Windows Desktop Notifications</label>
             </div>
@@ -8821,6 +9444,104 @@ async function testWebhook(wh: any) {
               </select>
               <span style="font-size: 10px; color: var(--text-muted);">Caps how many logs upload to dps.report at once.</span>
             </div>
+          </div>
+        </section>
+
+        <!-- ─── CARD: Sound ─── -->
+        <section class="settings-card">
+          <header class="settings-card-head">
+            <span class="settings-card-icon"><i class="fa-solid fa-volume-high"></i></span>
+            <div class="settings-card-titles">
+              <h3>Sound</h3>
+              <p>Play a short chime when a log finishes uploading.</p>
+            </div>
+          </header>
+          <div class="settings-card-body">
+            <div class="form-checkbox">
+              <input id="sound-notif" type="checkbox" bind:checked={sound_notifications} onchange={() => persistConfig()}/>
+              <label for="sound-notif">Play sound on successful upload</label>
+            </div>
+
+            <div class="sound-settings">
+              <div class="sound-row">
+                <label for="sound-select">Built-in sound</label>
+                {#if custom_sound_path}
+                  <div class="sound-current">
+                    <i class="fa-solid fa-waveform"></i>
+                    <span>Custom: {custom_sound_name()}</span>
+                  </div>
+                {:else}
+                  <select id="sound-select" class="settings-select" bind:value={sound_id} onchange={() => persistConfig()}>
+                    <option value="chime">Classic Chime</option>
+                    <option value="soft_bell">Soft Bell</option>
+                    <option value="rising_two_note">Rising Two-Note</option>
+                    <option value="success_arpeggio">Success Arpeggio</option>
+                  </select>
+                {/if}
+              </div>
+
+              <div class="sound-row">
+                <span id="test-label">Test sound</span>
+                <div class="sound-actions">
+                  <button type="button" class="sound-btn primary" onclick={test_sound}>Play</button>
+                  <button type="button" class="sound-btn" onclick={stop_sound}>Stop</button>
+                </div>
+              </div>
+
+              <div class="sound-row">
+                <label for="custom-sound">Custom sound</label>
+                <div class="sound-actions">
+                  <button id="custom-sound" type="button" class="sound-btn" onclick={import_custom_sound}>
+                    {custom_sound_path ? "Replace custom sound" : "Import custom sound"}
+                  </button>
+                  {#if custom_sound_path}
+                    {#if confirm_remove_custom}
+                      <button type="button" class="sound-btn danger" onclick={remove_custom_sound}>Yes, remove</button>
+                      <button
+                        type="button"
+                        class="sound-btn"
+                        onclick={() => (confirm_remove_custom = false)}
+                      >Cancel</button>
+                    {:else}
+                      <button type="button" class="sound-btn danger" onclick={remove_custom_sound}>Remove</button>
+                    {/if}
+                  {/if}
+                </div>
+              </div>
+
+              {#if custom_sound_path}
+                <div class="sound-file">
+                  <i class="fa-solid fa-file-audio"></i>
+                  <span>{custom_sound_name()}</span>
+                  <span class="sound-hint">MP3 or WAV · max 5 MB · max 10 seconds</span>
+                </div>
+              {/if}
+
+              <div class="sound-volume-row">
+                <label for="sound-volume">Volume</label>
+                <input
+                  id="sound-volume"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  bind:value={sound_volume}
+                  onchange={() => persistConfig()}
+                />
+                <span class="sound-value">{sound_volume}%</span>
+              </div>
+            </div>
+
+            {#if sound_message}
+              <div
+                class="sound-message"
+                class:error={sound_message.startsWith("Could not") ||
+                  sound_message.startsWith("The custom") ||
+                  sound_message.startsWith("Custom sound removed from settings")}
+                aria-live="polite"
+              >{sound_message}</div>
+            {/if}
+            <span class="help">Test works even when upload sounds are off; uploads stay silent. Supported custom sound extensions: .mp3 and .wav.</span>
           </div>
         </section>
 
@@ -10438,53 +11159,119 @@ async function testWebhook(wh: any) {
   {#if missingMinimized}
     {#if missingBadgeVisible}
           <button
-            type="button"
-            class="missing-minimized-chip"
-            onclick={restoreMissingLogs}
-            title="Restore missed-logs modal"
-          >
-            <i class="fa-solid fa-triangle-exclamation"></i>
-            <span>Missed logs {missingBadgeLabel}</span>
+                      type="button"
+                      class="missing-minimized-chip"
+                      transition:fade={{ duration: 120 }}
+                      onclick={restoreMissingLogs}
+                      title="Restore manage-logs modal"
+                    >
+            <i class="fa-solid fa-layer-group"></i>
+            <span>Manage Logs {missingBadgeLabel}</span>
             <i class="fa-solid fa-expand"></i>
           </button>
         {/if}
   {:else}
     <div
-      class="missing-modal-overlay"
-            role="dialog"
+          class="missing-modal-overlay"
+          transition:fade={{ duration: 180 }}
+                role="dialog"
             tabindex="-1"
             aria-modal="true"
-      aria-label="Missed logs"
+      aria-label="Manage logs"
       onclick={(e) => { if (e.target === e.currentTarget) closeMissingLogs(); }}
       onkeydown={(e) => { if (e.key === "Escape") closeMissingLogs(); }}
     >
-      <div class="missing-modal-card">
+      <div
+        class="missing-modal-card"
+        in:fly={{ y: 10, duration: prefersReducedMotion ? 0 : 180 }}
+        out:fly={{ y: -8, duration: prefersReducedMotion ? 0 : 140 }}
+      >
         <div class="missing-modal-head">
           <div class="missing-modal-title">
-            <i class="fa-solid fa-magnifying-glass"></i>
-            Missed logs
+            <i class="fa-solid fa-layer-group"></i>
+            Manage Logs
           </div>
           <div class="missing-modal-actions">
-            <button type="button" class="missing-modal-btn" onclick={() => refreshMissingLogs()} disabled={missingScanning} title="Rescan">
-              <i class="fa-solid fa-rotate"></i>
-            </button>
+                      {#if manageTab === "category"}
+                                    <button
+                                      type="button"
+                                      class="missing-modal-btn missing-modal-action"
+                                      class:loading={categoryRefreshing}
+                                      onclick={refreshCategoryLogs}
+                                      disabled={categoryRefreshing}
+                                      title={categoryRefreshing ? "Refreshing category…" : "Refresh category"}
+                                      aria-label={categoryRefreshing ? "Refreshing category" : "Refresh category"}
+                                      aria-busy={categoryRefreshing}
+                                    >
+                                      <i class="fa-solid {categoryRefreshing ? 'fa-spinner fa-spin' : 'fa-rotate'}"></i>
+                                      <span>{categoryRefreshing ? "Refreshing…" : "Refresh"}</span>
+                                    </button>
+                                  {:else}
+                                    <button
+                                      type="button"
+                                      class="missing-modal-btn missing-modal-action"
+                                      class:loading={missingScanning}
+                                      onclick={() => refreshMissingLogs()}
+                                      disabled={missingScanning}
+                                      title={missingScanning ? "Scanning…" : "Rescan"}
+                                      aria-label={missingScanning ? "Scanning" : "Rescan missing logs"}
+                                      aria-busy={missingScanning}
+                                    >
+                                      <i class="fa-solid {missingScanning ? 'fa-spinner fa-spin' : 'fa-rotate'}"></i>
+                                      <span>{missingScanning ? "Scanning…" : "Rescan"}</span>
+                                    </button>
+                                  {/if}
             <button type="button" class="missing-modal-btn" onclick={minimizeMissingLogs} title="Minimize">
               <i class="fa-solid fa-minus"></i>
             </button>
-            <button type="button" class="missing-modal-btn" onclick={closeMissingLogs} aria-label="Close missed logs" title="Close">
+            <button type="button" class="missing-modal-btn" onclick={closeMissingLogs} aria-label="Close manage logs" title="Close">
               <i class="fa-solid fa-xmark"></i>
             </button>
           </div>
         </div>
 
-        <div class="missing-modal-body">
-          {#if missingError}
-            <div class="missing-error" role="alert">
-              <i class="fa-solid fa-triangle-exclamation"></i>
-              <span>{missingError}</span>
-              <button type="button" class="missing-modal-btn" onclick={() => openMissingLogs()}>Retry</button>
-            </div>
-          {:else if !missingSnapshot}
+        <div class="manage-tabbar" role="tablist" aria-label="Manage Logs views">
+          <button
+            type="button"
+            role="tab"
+            class="manage-tab"
+            class:active={manageTab === "category"}
+            aria-selected={manageTab === "category"}
+            aria-controls="manage-logs-panel"
+            onclick={() => (manageTab = "category")}
+          >
+            Category
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="manage-tab"
+            class:active={manageTab === "missed"}
+            aria-selected={manageTab === "missed"}
+            aria-controls="manage-logs-panel"
+            onclick={() => (manageTab = "missed")}
+          >
+            Missed Logs
+          </button>
+        </div>
+
+        <div class="missing-modal-status" class:is-busy={categoryRefreshing || missingScanning} role="status" aria-live="polite">
+          {#if modalActionStatus}
+            <i class="fa-solid {categoryRefreshing || missingScanning ? 'fa-spinner fa-spin' : 'fa-check'}"></i>
+            <span>{modalActionStatus}</span>
+          {/if}
+        </div>
+
+        <div class="missing-modal-body" id="manage-logs-panel" role="tabpanel">
+          {#if manageTab === "category"}
+            <CategoryTree tree={categoryTree} resetToken={categoryResetToken}></CategoryTree>
+                      {:else if missingError}
+                                  <div class="missing-error" role="alert">
+                                    <i class="fa-solid fa-triangle-exclamation"></i>
+                                    <span>{missingError}</span>
+                                    <button type="button" class="missing-modal-btn" onclick={() => openManageLogs("missed")}>Retry</button>
+                                  </div>
+                                {:else if !missingSnapshot}
             <div class="missing-scanning">
               <i class="fa-solid fa-spinner fa-spin"></i>
               <span>Scanning the log folder for missed logs…</span>
@@ -10517,12 +11304,18 @@ async function testWebhook(wh: any) {
                                                             disabled={deletingShortLogs || missingBatchActive || missingStarting}
                                                           >
                                                             <i class="fa-solid {deletingShortLogs ? 'fa-spinner fa-spin' : 'fa-trash-can'}"></i>
-                                                            {deletingShortLogs ? "Deleting…" : `Delete ${missingSnapshot.excludedMinFight} now`}
+                                                            {deletingShortLogs ? "Deleting…" : `Delete ${missingSnapshot.excludedMinFight} marked`}
                                                           </button>
                                                         </div>
-                                                        {#if deleteShortLogsError}
-                                                          <span class="missing-delete-error">{deleteShortLogsError}</span>
-                                                        {/if}
+                                                        {#if deleteShortLogsSummary}
+                                                                                                                  <span class="missing-delete-summary">{deleteShortLogsSummary}</span>
+                                                                                                                {/if}
+                                                                                                                {#if deleteShortLogsDetail}
+                                                                                                                  <span class="missing-delete-error">{deleteShortLogsDetail}</span>
+                                                                                                                {/if}
+                                                                                                                {#if deleteShortLogsError}
+                                                                                                                  <span class="missing-delete-error">{deleteShortLogsError}</span>
+                                                                                                                {/if}
                                                       {/if}
                                                     {:else}
                           <strong>No missed logs</strong>
@@ -10598,12 +11391,18 @@ async function testWebhook(wh: any) {
                                                                                                   disabled={deletingShortLogs || missingBatchActive || missingStarting}
                                                                                                 >
                                                                                                   <i class="fa-solid {deletingShortLogs ? 'fa-spinner fa-spin' : 'fa-trash-can'}"></i>
-                                                                                                  {deletingShortLogs ? "Deleting…" : `Delete ${missingSnapshot.excludedMinFight} now`}
+                                                                                                  {deletingShortLogs ? "Deleting…" : `Delete ${missingSnapshot.excludedMinFight} marked`}
                                                                                                 </button>
                                                                                               </div>
-                                                                                              {#if deleteShortLogsError}
-                                                                                                <span class="missing-delete-error">{deleteShortLogsError}</span>
-                                                                                              {/if}
+                                                                                              {#if deleteShortLogsSummary}
+                                                                                                                                                        <span class="missing-delete-summary">{deleteShortLogsSummary}</span>
+                                                                                                                                                      {/if}
+                                                                                                                                                      {#if deleteShortLogsDetail}
+                                                                                                                                                        <span class="missing-delete-error">{deleteShortLogsDetail}</span>
+                                                                                                                                                      {/if}
+                                                                                                                                                      {#if deleteShortLogsError}
+                                                                                                                                                        <span class="missing-delete-error">{deleteShortLogsError}</span>
+                                                                                                                                                      {/if}
                                                                                             {/if}
                                                                                             {#if min_log_seconds <= 0}
                                 <span class="missing-filter-hint">Set Min fight seconds in Settings to enable this.</span>
@@ -10629,7 +11428,40 @@ async function testWebhook(wh: any) {
                             {/if}
 
                             <div class="missing-list" aria-live="polite">
-                                                          {#if missingBatchItems.length > 0}
+                                                        {#if missingOtherItems.length > 0 && missingBatchItems.length > 0}
+                                                          <div class="missing-section">
+                                                            <div class="missing-section-title">
+                                                              Other missing logs
+                                                              <span>{missingOtherItems.length}</span>
+                                                            </div>
+                                                            {#each missingOtherItems as item (item.path)}
+                                                              <div class="missing-row" class:is-pending={item.status !== "ready"}>
+                                                                <i class="fa-solid {item.status === 'ready' ? 'fa-circle-dot' : 'fa-hourglass-half'}"></i>
+                                                                <div class="missing-row-main">
+                                                                  <strong>{item.name}</strong>
+                                                                  <span>{item.relativePath}</span>
+                                                                </div>
+                                                                <div class="missing-row-meta">
+                                                                  <span>{formatMissingBytes(item.sizeBytes)}</span>
+                                                                  <span>{formatMissingDate(item.modifiedMs)}</span>
+                                                                  <span class="missing-status missing-status-{item.status}">
+                                                                    {item.status === "ready" ? "Ready" : item.status === "queued" ? "Queued" : "Active"}
+                                                                  </span>
+                                                                </div>
+                                                              </div>
+                                                            {/each}
+                                                            {#if missingSnapshot && missingOtherItems.length > 0 && missingSnapshotLoadedCount < missingSnapshot.missingCount}
+                                                              <div class="missing-more">
+                                                                <button type="button" class="missing-modal-btn" onclick={showMissingMore} disabled={missingLoadingMore}>
+                                                                  <i class="fa-solid {missingLoadingMore ? 'fa-spinner fa-spin' : 'fa-list'}"></i>
+                                                                  {missingLoadingMore ? "Loading…" : "Show more missing logs"}
+                                                                </button>
+                                                              </div>
+                                                            {/if}
+                                                          </div>
+                                                        {/if}
+
+                                                        {#if missingBatchItems.length > 0}
                                                             {#each missingBatchPage as item (item.path)}
                                                               <div
                                                                 class="missing-row"
@@ -10681,13 +11513,13 @@ async function testWebhook(wh: any) {
                                               </button>
                                             </div>
                                           {/if}
-                                        {:else if missingHasMore}
-                                          <div class="missing-more">
-                                            <button type="button" class="missing-modal-btn" onclick={showMissingMore} disabled={missingLoadingMore}>
-                                              <i class="fa-solid {missingLoadingMore ? 'fa-spinner fa-spin' : 'fa-list'}"></i>
-                                              {missingLoadingMore ? "Loading…" : `Show ${Math.min(200, missingSnapshot.missingCount - missingLoadedCount)} more`}
-                                            </button>
-                                          </div>
+                                        {:else if missingSnapshotHasMore}
+                                                                                  <div class="missing-more">
+                                                                                    <button type="button" class="missing-modal-btn" onclick={showMissingMore} disabled={missingLoadingMore}>
+                                                                                      <i class="fa-solid {missingLoadingMore ? 'fa-spinner fa-spin' : 'fa-list'}"></i>
+                                                                                      {missingLoadingMore ? "Loading…" : `Show ${Math.min(200, missingSnapshot.missingCount - missingSnapshotLoadedCount)} more`}
+                                                                                    </button>
+                                                                                  </div>
                                         {:else if missingSnapshot.unreadableCount > 0}
                                           <p class="missing-warning">
                                             <i class="fa-solid fa-circle-info"></i>
@@ -10695,18 +11527,29 @@ async function testWebhook(wh: any) {
                                           </p>
                                         {/if}
           {/if}
-        </div>
+                  </div>
 
-        <div class="missing-modal-foot">
-          <button
-                      type="button"
-                      class="missing-primary-btn"
-                      onclick={requestStartMissingUploads}
-                      disabled={!missingCanStart}
-                                >
-                                  <i class="fa-solid {missingStarting ? 'fa-spinner fa-spin' : missingBatchPaused ? 'fa-pause' : 'fa-play'}"></i>
-                                                                                  {missingPrimaryLabel}
-                                                        </button>
+                  {#if manageTab === "category"}
+                    <div class="missing-modal-foot">
+                      <button type="button" class="missing-secondary-btn" onclick={closeMissingLogs}>
+                        <i class="fa-solid fa-xmark"></i> Close
+                      </button>
+                      <button type="button" class="missing-secondary-btn" onclick={refreshCategoryLogs}>
+                        <i class="fa-solid fa-rotate"></i> Refresh
+                      </button>
+                      <span class="missing-foot-note">Read-only browser · {categoryLogs.length} logs</span>
+                    </div>
+                  {:else}
+                  <div class="missing-modal-foot">
+                    <button
+                                type="button"
+                                class="missing-primary-btn"
+                                onclick={requestStartMissingUploads}
+                                disabled={!missingCanStart}
+                                          >
+                                            <i class="fa-solid {missingStarting ? 'fa-spinner fa-spin' : missingBatchPaused ? 'fa-pause' : 'fa-play'}"></i>
+                                                                                            {missingPrimaryLabel}
+                                                                  </button>
                                   {#if uploadPaused}
                                     <button type="button" class="missing-secondary-btn" onclick={resumeMissingUploads}>
                                       <i class="fa-solid fa-play"></i> Resume uploads
@@ -10727,11 +11570,12 @@ async function testWebhook(wh: any) {
                                                                                                                                                   Start uses manual uploads (bypasses the minimum log-age wait). Pending logs stay in the queue drawer.
                                                                                                                                                 {/if}
                                   </span>
-        </div>
-      </div>
-    </div>
-  {/if}
-{/if}
+                                          </div>
+                                                    {/if}
+                                          </div>
+                                        </div>
+                                    {/if}
+                                    {/if}
 
 <style>
   /* ── Global Upload Queue pill (footer, visible on every tab) ── */
@@ -10976,9 +11820,14 @@ async function testWebhook(wh: any) {
                   font-size: 11px;
                 }
                 .missing-delete-error {
-                  color: #fca5a5;
-                  font-size: 11px;
-                }
+                                  color: #fca5a5;
+                                  font-size: 11px;
+                                }
+                                .missing-delete-summary {
+                                  color: var(--text-muted, #7c7f8a);
+                                  font-size: 11px;
+                                  line-height: 1.45;
+                                }
 
         .missing-batch-summary {
           display: flex;
@@ -11038,31 +11887,133 @@ async function testWebhook(wh: any) {
       font-weight: 700;
       color: var(--text, #f1f2f4);
     }
-    .missing-modal-title i { color: var(--accent, #6366f1); }
-    .missing-modal-actions {
-      display: flex;
-      align-items: center;
-      gap: 6px;
+    .missing-modal-title i {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 28px;
+          height: 28px;
+          border: 1px solid color-mix(in srgb, var(--accent, #6366f1) 35%, transparent);
+          border-radius: 8px;
+          background: color-mix(in srgb, var(--accent, #6366f1) 16%, transparent);
+          font-size: 13px;
+        }
+        .missing-modal-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .manage-tabbar {
+          display: flex;
+          align-items: stretch;
+          gap: 2px;
+          flex: none;
+          padding: 8px 12px 0;
+          border-bottom: 1px solid var(--border, #27272e);
+          background: color-mix(in srgb, #fff 1.5%, transparent);
+        }
+        .manage-tab {
+          position: relative;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-height: 36px;
+          padding: 0 14px;
+          border: 0;
+          border-radius: 8px 8px 0 0;
+          background: transparent;
+          color: var(--text-muted, #7c7f8a);
+          font: inherit;
+          font-size: 12px;
+          font-weight: 700;
+          white-space: nowrap;
+          cursor: pointer;
+          transition:
+            color 0.18s var(--ease-smooth),
+            background-color 0.18s var(--ease-smooth),
+            transform 0.18s var(--ease-smooth);
+        }
+        .manage-tab:hover {
+          color: var(--text, #f1f2f4);
+          background: color-mix(in srgb, #fff 4%, transparent);
+        }
+        .manage-tab:active {
+          transform: translateY(1px);
+        }
+        .manage-tab.active {
+          color: var(--text, #f1f2f4);
+          background: color-mix(in srgb, var(--accent, #6366f1) 16%, transparent);
+        }
+        .manage-tab.active::after {
+          content: "";
+          position: absolute;
+          left: 10px;
+          right: 10px;
+          bottom: -1px;
+          height: 2px;
+          border-radius: 2px;
+          background: var(--accent, #6366f1);
+        }
+        .manage-tab:focus-visible {
+                  outline: 2px solid var(--accent, #6366f1);
+                  outline-offset: -2px;
+                }
+            .missing-modal-status {
+              display: flex;
+              align-items: center;
+              gap: 6px;
+              min-height: 27px;
+              padding: 5px 16px;
+              border-bottom: 1px solid var(--border, #27272e);
+              background: color-mix(in srgb, #fff 1.5%, transparent);
+              color: var(--text-muted, #7c7f8a);
+              font-size: 11px;
+              font-weight: 600;
+            }
+            .missing-modal-status i { font-size: 11px; }
+            .missing-modal-status.is-busy { color: var(--text, #f1f2f4); }
+            .missing-modal-action {
+              width: auto;
+              min-width: 96px;
+              gap: 6px;
+              padding: 0 10px;
+              font-size: 11px;
+            }
+            .missing-modal-action span { white-space: nowrap; }
+            .missing-modal-btn {
+                  display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 30px;
+          height: 30px;
+          padding: 0;
+          border: 1px solid var(--border, #27272e);
+          border-radius: 7px;
+          background: color-mix(in srgb, #fff 4%, transparent);
+          color: var(--text, #f1f2f4);
+          font-size: 12px;
+          cursor: pointer;
+          transition:
+            background-color 0.16s var(--ease-smooth),
+            border-color 0.16s var(--ease-smooth),
+            transform 0.16s var(--ease-smooth);
+        }
+        .missing-modal-btn:hover:not(:disabled) {
+          background: color-mix(in srgb, var(--accent) 22%, transparent);
+          border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+        }
+        .missing-modal-btn:active:not(:disabled) {
+          transform: translateY(1px);
+        }
+        .missing-modal-btn:disabled { opacity: 0.45; cursor: default; }
+    .missing-modal-btn.loading {
+      cursor: wait;
+      background: color-mix(in srgb, var(--accent) 14%, transparent);
+      border-color: color-mix(in srgb, var(--accent) 45%, transparent);
     }
-    .missing-modal-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 30px;
-      height: 30px;
-      padding: 0;
-      border: 1px solid var(--border, #27272e);
-      border-radius: 7px;
-      background: color-mix(in srgb, #fff 4%, transparent);
-      color: var(--text, #f1f2f4);
-      font-size: 12px;
-      cursor: pointer;
+    .missing-modal-btn:disabled.loading {
+      opacity: 0.8;
     }
-    .missing-modal-btn:hover:not(:disabled) {
-      background: color-mix(in srgb, var(--accent) 22%, transparent);
-      border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    }
-    .missing-modal-btn:disabled { opacity: 0.45; cursor: default; }
     .missing-modal-body {
       flex: 1;
       min-height: 0;
@@ -11079,32 +12030,47 @@ async function testWebhook(wh: any) {
       background: color-mix(in srgb, #fff 2%, transparent);
     }
     .missing-primary-btn,
-    .missing-secondary-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 8px 12px;
-      border-radius: 8px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .missing-primary-btn {
-      border: 1px solid color-mix(in srgb, var(--accent) 65%, transparent);
-      background: var(--accent, #6366f1);
-      color: #fff;
-    }
-    .missing-primary-btn:hover:not(:disabled) {
-      background: color-mix(in srgb, var(--accent) 88%, #000);
-    }
-    .missing-secondary-btn {
-      border: 1px solid var(--border, #27272e);
-      background: color-mix(in srgb, #fff 4%, transparent);
-      color: var(--text, #f1f2f4);
-    }
-    .missing-secondary-btn:hover:not(:disabled) {
-      background: color-mix(in srgb, var(--accent) 16%, transparent);
-    }
+        .missing-secondary-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 8px 12px;
+          border-radius: 8px;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          transition:
+            background-color 0.16s var(--ease-smooth),
+            border-color 0.16s var(--ease-smooth),
+            transform 0.16s var(--ease-smooth);
+        }
+        .missing-primary-btn {
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 6px;
+                  padding: 8px 12px;
+                  border-radius: 8px;
+                  font-size: 12px;
+                  font-weight: 600;
+                  border: 1px solid color-mix(in srgb, var(--accent) 65%, transparent);
+                  background: var(--accent, #6366f1);
+                  color: #fff;
+                }
+        .missing-primary-btn:hover:not(:disabled) {
+          background: color-mix(in srgb, var(--accent) 88%, #000);
+        }
+        .missing-primary-btn:active:not(:disabled),
+        .missing-secondary-btn:active:not(:disabled) {
+          transform: translateY(1px);
+        }
+        .missing-secondary-btn {
+          border: 1px solid var(--border, #27272e);
+          background: color-mix(in srgb, #fff 4%, transparent);
+          color: var(--text, #f1f2f4);
+        }
+        .missing-secondary-btn:hover:not(:disabled) {
+          background: color-mix(in srgb, var(--accent) 16%, transparent);
+        }
     .missing-primary-btn:disabled,
     .missing-secondary-btn:disabled {
       opacity: 0.45;
@@ -11118,16 +12084,20 @@ async function testWebhook(wh: any) {
     }
 
     .missing-scanning,
-    .missing-empty {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      min-height: 240px;
-      text-align: center;
-      color: var(--text-muted, #7c7f8a);
-    }
+        .missing-empty {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 8px;
+          min-height: 240px;
+          padding: 24px;
+          text-align: center;
+          color: var(--text-muted, #7c7f8a);
+          background: var(--bg-panel, #14141a);
+          border: 1px solid var(--border, #27272e);
+          border-radius: var(--radius, 10px);
+        }
     .missing-scanning i { font-size: 24px; color: var(--accent, #6366f1); }
     .missing-empty strong { color: var(--text, #f1f2f4); font-size: 16px; }
     .missing-empty span { max-width: 460px; font-size: 12px; }
@@ -11151,13 +12121,17 @@ async function testWebhook(wh: any) {
     }
 
     .missing-summary {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      margin-bottom: 14px;
-    }
+          display: flex;
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 16px;
+          flex-wrap: wrap;
+          margin-bottom: 14px;
+          padding: 12px;
+          border: 1px solid var(--border, #27272e);
+          border-radius: var(--radius, 10px);
+          background: var(--bg-panel, #14141a);
+        }
     .missing-folder {
       display: flex;
       align-items: flex-start;
@@ -11193,32 +12167,68 @@ async function testWebhook(wh: any) {
     .missing-stats strong { color: var(--text, #f1f2f4); }
 
     .missing-list {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .missing-row {
-      display: grid;
-      grid-template-columns: 16px minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 10px;
-      padding: 8px 10px;
-      border: 1px solid transparent;
-      border-radius: 8px;
-      background: color-mix(in srgb, #fff 3%, transparent);
-    }
-    .missing-row:hover {
-      background: color-mix(in srgb, var(--accent) 8%, transparent);
-      border-color: color-mix(in srgb, var(--accent) 22%, transparent);
-    }
-    .missing-row.is-pending {
-      background: color-mix(in srgb, #f59e0b 7%, transparent);
-    }
-    .missing-row > i {
-      font-size: 12px;
-      color: var(--text-muted, #7c7f8a);
-    }
-    .missing-row.is-pending > i { color: #f59e0b; }
+          display: flex;
+          flex-direction: column;
+          gap: 7px;
+        }
+        .missing-section {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          padding-top: 6px;
+        }
+        .missing-section + .missing-section {
+          padding-top: 12px;
+          border-top: 1px solid var(--border, #2a3744);
+        }
+        .missing-section-title {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 11px;
+          font-weight: 700;
+          color: var(--text, #f1f2f4);
+        }
+        .missing-section-title span {
+          min-width: 20px;
+          height: 20px;
+          padding: 0 6px;
+          border-radius: 10px;
+          background: color-mix(in srgb, #fff 8%, transparent);
+          color: var(--text-muted, #94a3b8);
+          font-size: 10px;
+          font-weight: 700;
+          line-height: 20px;
+          text-align: center;
+        }
+        .missing-row {
+          display: grid;
+          grid-template-columns: 16px minmax(0, 1fr) auto;
+          align-items: center;
+          gap: 10px;
+          padding: 9px 11px;
+          border: 1px solid transparent;
+          border-radius: 9px;
+          background: color-mix(in srgb, #fff 3%, transparent);
+          transition:
+            background-color 0.16s var(--ease-smooth),
+            border-color 0.16s var(--ease-smooth),
+            box-shadow 0.16s var(--ease-smooth);
+        }
+        .missing-row:hover {
+          background: color-mix(in srgb, var(--accent) 8%, transparent);
+          border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+          box-shadow: inset 2px 0 0 var(--accent, #6366f1);
+        }
+        .missing-row.is-pending {
+          background: color-mix(in srgb, #f59e0b 7%, transparent);
+        }
+        .missing-row > i {
+          font-size: 13px;
+          color: var(--success, #10b981);
+          transition: color 0.16s var(--ease-smooth);
+        }
+        .missing-row.is-pending > i { color: #f59e0b; }
     .missing-row-main {
       display: flex;
       flex-direction: column;
@@ -11358,12 +12368,13 @@ async function testWebhook(wh: any) {
 
     @media (prefers-reduced-motion: reduce) {
       .missing-modal-btn,
-      .missing-primary-btn,
-      .missing-secondary-btn,
-      .missing-minimized-chip,
-      .missing-row {
-        transition: none !important;
-      }
+            .missing-primary-btn,
+            .missing-secondary-btn,
+            .missing-minimized-chip,
+            .missing-row,
+            .manage-tab {
+              transition: none !important;
+            }
     }
   </style>
 
