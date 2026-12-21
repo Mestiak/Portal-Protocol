@@ -30,6 +30,7 @@ export interface DefensePlayerStat {
   damageTakenCount: number;
   powerDamageTaken: number;
   conditionDamageTaken: number;
+  conditionDamageTakenCount: number;
   strikeDamageTaken: number;
   lifeLeechDamageTaken: number;
   downedDamageTaken: number;
@@ -226,6 +227,7 @@ export function extractDefenseSupport(raw: any): DefenseSupportStats | null {
         damageTakenCount: num(d.damageTakenCount),
         powerDamageTaken: num(d.powerDamageTaken),
         conditionDamageTaken: num(d.conditionDamageTaken),
+        conditionDamageTakenCount: num(d.conditionDamageTakenCount),
         strikeDamageTaken: num(d.strikeDamageTaken),
         lifeLeechDamageTaken: num(d.lifeLeechDamageTaken),
         downedDamageTaken: num(d.downedDamageTaken),
