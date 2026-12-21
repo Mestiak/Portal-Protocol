@@ -379,6 +379,11 @@
   // Wingman while still making the click feel responsive.
   let wingmanManualCooldown = $state<Record<string, number>>({});
   const WM_MANUAL_VERIFY_COOLDOWN_MS = 10000;
+  // Background re-check cadence for stuck queued logs, and how many to check
+  // per sweep. The per-log cooldown (2 min) is the real fairness limit; the
+  // sweep cap keeps one busy client from turning into a request storm.
+  const WM_AUTO_VERIFY_COOLDOWN_MS = 120000;
+  const WM_AUTO_VERIFY_MAX_PER_SWEEP = 3;
 
   // Serial retry queue: drains failed Wingman imports one at a time (with a gap)
   // so N clients recovering simultaneously don't stampede the server. Concurrency 1.
@@ -1199,33 +1204,49 @@
       enqueueWingmanRetry(file_path);
     }
 
-    // Pending/Queued badge click: ask Wingman for the current truth, then recover
-    // if it is still in flight or was not found. The retry path prechecks
-    // checkLogQueuedOrDB / checkUpload, so this is safe for a log that is already
-    // queued or imported — it will just confirm the state instead of duplicating.
-    async function verifyAndRecoverWingman(file_path: string) {
-      if (wingmanUi[file_path] === "verifying") return;
-      const now = Date.now();
-      if (wingmanManualCooldown[file_path] && now - wingmanManualCooldown[file_path] < WM_MANUAL_VERIFY_COOLDOWN_MS) {
-        showToast("Wingman is already being checked — give it a few seconds.", "default");
-        return;
-      }
-      wingmanManualCooldown[file_path] = now;
-      wingmanUi[file_path] = "verifying";
-      try {
-        const result = await invoke<string>("verify_wingman_status", { filePath: file_path });
-        if (result === "in_progress" || result === "failed") {
-          sendToWingman(file_path);
-        } else if (result === "unavailable") {
-          showToast("Wingman is unavailable right now — try again in a moment.", "default");
+    // Pending/Queued badge click (and the background safety net): ask Wingman for
+      // the current truth, then recover if it is still in flight or was not found.
+      // The retry path prechecks checkLogQueuedOrDB / checkUpload, so this is safe
+      // for a log that is already queued or imported — it will just confirm the
+      // state instead of duplicating. The result is patched into the rendered
+      // history/filter arrays immediately so the badge updates without a filter
+      // change or a full page reload.
+      function verifyWingmanLog(file_path: string, manual: boolean) {
+        if (wingmanUi[file_path] === "verifying") return;
+        const now = Date.now();
+        const cooldown = manual ? wingmanManualCooldown : verifyCooldown;
+        const cooldownMs = manual ? WM_MANUAL_VERIFY_COOLDOWN_MS : WM_AUTO_VERIFY_COOLDOWN_MS;
+        if (cooldown[file_path] && now - cooldown[file_path] < cooldownMs) {
+          if (manual) showToast("Wingman is already being checked — give it a few seconds.", "default");
+          return;
         }
-      } catch (e) {
-        console.error("Wingman verify failed:", e);
-        showToast(`Could not check Wingman: ${e}`, "default");
-      } finally {
-        wingmanUi[file_path] = null;
+        cooldown[file_path] = now;
+        wingmanUi[file_path] = "verifying";
+        invoke<string>("verify_wingman_status", { filePath: file_path })
+          .then((result) => {
+            if (result === "imported" || result === "queued" || result === "failed" || result === "in_progress") {
+              updateLogInUploads(file_path, (l: any) =>
+                l.wingman_status === result ? l : { ...l, wingman_status: result },
+              );
+            }
+            if (result === "unavailable") {
+              showToast("Wingman is unavailable right now — try again in a moment.", "default");
+            } else if (manual && (result === "in_progress" || result === "failed")) {
+              sendToWingman(file_path);
+            }
+          })
+          .catch((e) => {
+            console.error("Wingman verify failed:", e);
+            showToast(`Could not check Wingman: ${e}`, "default");
+          })
+          .finally(() => {
+            wingmanUi[file_path] = null;
+          });
       }
-    }
+
+      function verifyAndRecoverWingman(file_path: string) {
+        verifyWingmanLog(file_path, true);
+      }
 
   let wingmanRetryCooldown = $state<Record<string, number>>({});
   // On Wingman recovery, sweep all failed logs into the queue. Jitter spreads
@@ -5780,10 +5801,11 @@ let groupedFeed = $derived.by(() => {
     const statusInterval = setInterval(() => {
       const tickAt = Date.now();
       const busy =
-        dpsQueue.length > 0 ||
-        wingmanQueue.length > 0 ||
-        onHoldCount > 0 ||
-        failedWingmanCount > 0;
+              dpsQueue.length > 0 ||
+              wingmanQueue.length > 0 ||
+              onHoldCount > 0 ||
+              failedWingmanCount > 0 ||
+              allHistory.some((h) => h.wingman_status === "queued");
       const intervalMs = busy ? 20000 : 60000;
       if (tickAt - lastHealthCheck >= intervalMs) {
         lastHealthCheck = tickAt;
@@ -5796,17 +5818,29 @@ let groupedFeed = $derived.by(() => {
       const pendingOnHold = allHistory.filter((h) => h.status === "On Hold" && !dpsQueue.includes(h.file_path));
       for (const h of pendingOnHold) enqueueDpsRetry(h.file_path);
       if (dpsQueue.length > 0) processDpsQueue();
-      // Wingman safety net: verify orphaned in_progress logs (no EI re-run)
-      const pendingWingman = allHistory.filter((h) => (h.wingman_status === "in_progress") && !wingmanQueue.includes(h.file_path));
-      for (const h of pendingWingman) {
-        const now = Date.now();
-        if (verifyCooldown[h.file_path] && now - verifyCooldown[h.file_path] < 120000) continue;
-        verifyCooldown[h.file_path] = now;
-        wingmanUi[h.file_path] = "verifying";
-        invoke("verify_wingman_status", { filePath: h.file_path })
-          .catch((e) => console.error("verify failed:", e))
-          .finally(() => { wingmanUi[h.file_path] = null; });
-      }
+      // Wingman safety net: verify orphaned in_progress logs and stale queued
+            // logs (no EI re-run). Queued logs are auto-checked a few times a minute
+            // so badges flip to Imported without a manual click.
+            const pendingWingman = allHistory.filter((h) =>
+              (h.wingman_status === "in_progress" || h.wingman_status === "queued") &&
+              !wingmanQueue.includes(h.file_path) &&
+              wingmanUi[h.file_path] !== "verifying"
+            );
+            const now = Date.now();
+                  const dueWingman = pendingWingman.filter((h) => {
+                    const last = verifyCooldown[h.file_path];
+                    return !last || now - last >= WM_AUTO_VERIFY_COOLDOWN_MS;
+                  });
+                  // Oldest unchecked/least-recently-checked first, so a large queued batch
+                  // doesn't let the same first logs cycle while newer ones starve.
+                  const queuedToCheck = dueWingman
+                    .filter((h) => h.wingman_status === "queued")
+                    .sort((a, b) => (verifyCooldown[a.file_path] ?? 0) - (verifyCooldown[b.file_path] ?? 0))
+                    .slice(0, WM_AUTO_VERIFY_MAX_PER_SWEEP);
+                  const inProgressToCheck = dueWingman.filter((h) => h.wingman_status === "in_progress");
+                  for (const h of [...queuedToCheck, ...inProgressToCheck]) {
+                    verifyWingmanLog(h.file_path, false);
+                  }
       // On Hold failed logs: re-enqueue
       const pendingFailed = allHistory.filter((h) => h.status === "On Hold" && (!h.wingman_status || h.wingman_status === "failed") && !h.is_convergence && !h.is_story && !wingmanQueue.includes(h.file_path));
       for (const h of pendingFailed) enqueueWingmanRetry(h.file_path);
@@ -7535,12 +7569,12 @@ async function testWebhook(wh: any) {
           {:else if wmState === "queued"}
                       <button class="wm-chip wm-queued custom-tooltip-container" onclick={(e) => { e.stopPropagation(); verifyAndRecoverWingman(log.file_path); }}>
                         <img src="/wingman_icon.png" alt="" class="wm-spin" style="width:14px;height:14px;vertical-align:middle;" /> Queued in Wingman
-                        <span class="custom-tooltip">Wingman has this log queued; it is not in the database yet. Click to re-check and retry if needed.</span>
+                        <span class="custom-tooltip">Wingman has this log queued; it is not in the database yet. Auto-checked about every 2 minutes. Click to check now.</span>
                       </button>
                     {:else if wmState === "pending"}
                       <button class="wm-chip wm-pending custom-tooltip-container" onclick={(e) => { e.stopPropagation(); verifyAndRecoverWingman(log.file_path); }}>
                         <img src="/wingman_icon.png" alt="" class="wm-spin" style="width:14px;height:14px;vertical-align:middle;" /> Pending
-                        <span class="custom-tooltip">Upload started; waiting for Wingman. Click to re-check and retry if it is still in flight.</span>
+                        <span class="custom-tooltip">Upload started; waiting for Wingman. Auto-checked about every 2 minutes. Click to check now.</span>
                       </button>
                       <button class="wm-cancel" onclick={(e) => { e.stopPropagation(); invoke("update_log_status", { filePath: log.file_path, status: "failed" }); wingmanQueue = wingmanQueue.filter((p) => p !== log.file_path); }} title="Cancel">✕</button>
                     {:else if wmState === "done"}
