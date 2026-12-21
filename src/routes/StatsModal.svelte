@@ -59,8 +59,8 @@
   // 4: the name maps (skillMap/buffMap) ride along, so a cached open can still
   //    resolve skill names instead of falling back to the boss name.
   // 5: mechanics timeline entries gained `closeName`/`closeDist` — caches from
-  //    before that carry the close-spawn name inside `detail` and no fields.
-  // 6: rage-hit rows carry their own actor. Caches from version 5 were parsed
+    //    before that carry the close-spawn name inside `detail` and no fields.
+    // 6: rage-hit rows carry their own actor. Caches from version 5 were parsed
   //    before that and credit one player with a whole simultaneous dome.
   // 7: Deimos oil downs carry their own timestamp. Version 6 entries have the
   //    down but no time, which rendered as "NaN:NaN".
@@ -92,8 +92,9 @@
   // 29: early drops name what they were early for.
   // 30: a qualifying bubble lift outranks an ambient geyser eruption.
   // 31: Aetherblade Hideout CM Exposed applications and downs.
-  // 32: Exposed rows carry the stack count before and after each application.
-  const STATS_CACHE_VERSION = 32;
+    // 32: Exposed rows carry the stack count before and after each application.
+    // 33: defenseSupport gained conditionDamageTakenCount for direct-hit mitigation.
+    const STATS_CACHE_VERSION = 33;
 
   let { permalink, bossName = "", bossIcon = "/bosses/unknown.png", localPath, external, onClose }: {
     permalink: string;
@@ -562,99 +563,116 @@
   }
 
   function axMitigated(p: DefensePlayerStat): number {
-    return p.blockedCount + p.evadedCount + p.dodgeCount + p.invulnedCount;
-  }
+      return p.blockedCount + p.evadedCount + p.dodgeCount + p.invulnedCount;
+    }
 
-  function axMitigationPct(p: DefensePlayerStat): number {
-    const hits = p.damageTakenCount;
-    const mit = axMitigated(p);
-    return hits + mit > 0 ? (mit / (hits + mit)) * 100 : 0;
-  }
+    /** Direct hits only: condition damage is excluded because it can't be blocked/evaded. */
+    function axDirectHits(p: DefensePlayerStat): number {
+      return Math.max(0, p.damageTakenCount - p.conditionDamageTakenCount);
+    }
 
-  // ── Defense score ──
-  // Mitigation rate is the skill component; downs and deaths are measured against
-  // the squad worst, so a clean run for everyone doesn't distort the ranking.
-  // Players who were barely targeted don't qualify for the hero cards.
-  const DEFENSE_PARTICIPATION_FLOOR = 10; // damage-taken events
+    function axMitigationPct(p: DefensePlayerStat): number {
+      const hits = axDirectHits(p);
+      const mit = axMitigated(p);
+      return hits + mit > 0 ? (mit / (hits + mit)) * 100 : 0;
+    }
 
-  const DEFENSE_SCORE_TIP =
-    "Defensive score = 60% mitigation rate (blocked + evaded + dodged + invulned, as a share of hits " +
-    "taken, measured against the squad's best mitigator) + 25% for fewer downs + 15% for fewer " +
-    "deaths (measured against the squad worst). Categories nobody reached are left out and the " +
-    "rest rescaled to 100. Needs 10+ hits taken to qualify.";
+    /** Account is the stable identity; display names can repeat across accounts. */
+    function playerKey(p: { name: string; account: string }): string {
+      return p.account || p.name;
+    }
 
-  let defenseScore = $derived.by(() => {
-    const maxRate = Math.max(0, ...defensePlayers.map((p) => axMitigationPct(p) / 100));
-    const maxDowns = Math.max(0, ...defensePlayers.map((p) => p.downCount));
-    const maxDeaths = Math.max(0, ...defensePlayers.map((p) => p.deadCount));
-    // Every component is normalised to a 0..1 scale, so the weights mean what
-    // they say: PvE mitigation rates sit at 5-20%, and an unnormalised 60% of
-    // that would be worth ~10 points while a clean run was worth 40.
-    //
-    // A component nobody reached (no deaths on a clean run, no mitigation on a
-    // log where nobody blocked) is dropped and the rest rescaled. Keeping it
-    // would contribute its whole weight as zeros and quietly shrink the scale.
-    const parts = [
-      { w: 0.6, max: maxRate, v: (p: DefensePlayerStat) => axMitigationPct(p) / 100 / maxRate },
-      { w: 0.25, max: maxDowns, v: (p: DefensePlayerStat) => 1 - p.downCount / maxDowns },
-      { w: 0.15, max: maxDeaths, v: (p: DefensePlayerStat) => 1 - p.deadCount / maxDeaths },
-    ].filter((x) => x.max > 0);
-    const total = parts.reduce((a, x) => a + x.w, 0);
-    return new Map(defensePlayers.map((p) => {
-      const hits = p.damageTakenCount;
-      const score = total > 0
-        ? Math.round((100 / total) * parts.reduce((a, x) => a + x.w * x.v(p), 0))
-        : 0;
-      return [p.name, { score, eligible: hits >= DEFENSE_PARTICIPATION_FLOOR }] as const;
-    }));
-  });
+    // ── Defense score ──
+    // Mitigation rate is the skill component; downs and deaths are measured against
+    // the squad worst, so a clean run for everyone doesn't distort the ranking.
+    // Players who were barely targeted don't qualify for the hero cards.
+    const DEFENSE_PARTICIPATION_FLOOR = 10; // direct damage-taken events
 
-  // ── Defense: hero ranking + metric panels ──
-  let defenseTop = $derived.by(() => {
-    const rank = (p: DefensePlayerStat) => defenseScore.get(p.name)?.score ?? 0;
-    const byScore = [...defensePlayers].sort((a, b) => rank(b) - rank(a));
-    const eligible = byScore.filter((p) => defenseScore.get(p.name)?.eligible);
-    const pool = eligible.length >= Math.min(3, defensePlayers.length) ? eligible : byScore;
-    return pool.slice(0, 3);
-  });
+    const DEFENSE_SCORE_TIP =
+      "Defensive score = 60% direct-hit mitigation rate (blocked + evaded + dodged + invulned, " +
+      "as a share of direct hits taken + mitigations, condition damage excluded, measured against " +
+      "the squad's best mitigator) + 25% for fewer downs + 15% for fewer deaths (measured against " +
+      "the squad worst). Categories nobody reached are left out and the rest rescaled to 100. " +
+      "Needs 10+ direct hits to qualify.";
 
-  let defenseHero = $derived.by<AxHeroCfg | null>(() => {
-    const p = defenseTop[0];
-    if (!p) return null;
-    return {
-      player: p,
-      tier: "gold",
-      label: "Defensive MVP",
-      icon: "fa-shield-halved",
-      quote: "Defensive Play",
-      score: String(defenseScore.get(p.name)?.score ?? 0),
-      scoreLabel: "defensive score",
-      scoreTip: DEFENSE_SCORE_TIP,
-      rows: [
-        { label: "Damage taken", value: fmt(p.damageTaken * dsRate) },
-        { label: "Hits mitigated", value: String(axMitigated(p)) },
-        { label: "Downed / deaths", value: `${p.downCount} / ${p.deadCount}` },
-      ],
-    };
-  });
+      let defenseScore = $derived.by(() => {
+        const maxRate = Math.max(0, ...defensePlayers.map((p) => axMitigationPct(p) / 100));
+        const maxDowns = Math.max(0, ...defensePlayers.map((p) => p.downCount));
+        const maxDeaths = Math.max(0, ...defensePlayers.map((p) => p.deadCount));
+        // Every component is normalised to a 0..1 scale, so the weights mean what
+        // they say: PvE mitigation rates sit at 5-20%, and an unnormalised 60% of
+        // that would be worth ~10 points while a clean run was worth 40.
+        //
+        // A component nobody reached (no deaths on a clean run, no mitigation on a
+        // log where nobody blocked) is dropped and the rest rescaled. Keeping it
+        // would contribute its whole weight as zeros and quietly shrink the scale.
+        const parts = [
+          { w: 0.6, max: maxRate, v: (p: DefensePlayerStat) => axMitigationPct(p) / 100 / maxRate },
+          { w: 0.25, max: maxDowns, v: (p: DefensePlayerStat) => 1 - p.downCount / maxDowns },
+          { w: 0.15, max: maxDeaths, v: (p: DefensePlayerStat) => 1 - p.deadCount / maxDeaths },
+        ].filter((x) => x.max > 0);
+        const total = parts.reduce((a, x) => a + x.w, 0);
+        return new Map(defensePlayers.map((p) => {
+          const hits = axDirectHits(p);
+          const score = total > 0
+            ? Math.round((100 / total) * parts.reduce((a, x) => a + x.w * x.v(p), 0))
+            : 0;
+          return [playerKey(p), { score, eligible: hits >= DEFENSE_PARTICIPATION_FLOOR }] as const;
+        }));
+      });
 
-  let defenseRunners = $derived.by<AxRunnerCfg[]>(() =>
-    ["silver", "bronze"].flatMap((tier, i): AxRunnerCfg[] => {
-      const p = defenseTop[i + 1];
-      if (!p) return [];
-      return [{
-        player: p,
-        tier,
-        score: String(defenseScore.get(p.name)?.score ?? 0),
-        scoreTip: DEFENSE_SCORE_TIP,
-        rows: [
-          { label: "Damage taken", value: fmt(p.damageTaken * dsRate) },
-          { label: "Mitigated", value: `${fmtPct(axMitigationPct(p))}%` },
-          { label: "Downed / deaths", value: `${p.downCount} / ${p.deadCount}` },
-        ],
-      }];
-    }),
-  );
+      // ── Defense: hero ranking + metric panels ──
+      let defenseTop = $derived.by(() => {
+        const rank = (p: DefensePlayerStat) => defenseScore.get(playerKey(p))?.score ?? 0;
+        return [...defensePlayers]
+          .sort((a, b) => rank(b) - rank(a))
+          .filter((p) => defenseScore.get(playerKey(p))?.eligible)
+          .slice(0, 3);
+      });
+
+      let defenseHero = $derived.by<AxHeroCfg | null>(() => {
+        const p = defenseTop[0];
+        if (!p) return null;
+        const score = defenseScore.get(playerKey(p))?.score ?? 0;
+        if (score <= 0) return null;
+        return {
+          player: p,
+          tier: "gold",
+          label: "Defensive MVP",
+          icon: "fa-shield-halved",
+          quote: "Defensive Play",
+          score: String(score),
+          scoreLabel: "defensive score",
+          scoreTip: DEFENSE_SCORE_TIP,
+          rows: [
+            { label: "Damage taken", value: fmt(p.damageTaken * dsRate) },
+            { label: "Hits mitigated", value: String(axMitigated(p)) },
+            { label: "Mitigation rate", value: `${fmtPct(axMitigationPct(p))}%` },
+            { label: "Downed / deaths", value: `${p.downCount} / ${p.deadCount}` },
+          ],
+        };
+      });
+
+      let defenseRunners = $derived.by<AxRunnerCfg[]>(() =>
+        ["silver", "bronze"].flatMap((tier, i): AxRunnerCfg[] => {
+          const p = defenseTop[i + 1];
+          if (!p) return [];
+          const score = defenseScore.get(playerKey(p))?.score ?? 0;
+          if (score <= 0) return [];
+          return [{
+            player: p,
+            tier,
+            score: String(score),
+            scoreTip: DEFENSE_SCORE_TIP,
+            rows: [
+              { label: "Damage taken", value: fmt(p.damageTaken * dsRate) },
+              { label: "Mitigated", value: String(axMitigated(p)) },
+              { label: "Mitigation rate", value: `${fmtPct(axMitigationPct(p))}%` },
+              { label: "Downed / deaths", value: `${p.downCount} / ${p.deadCount}` },
+            ],
+          }];
+        }),
+      );
 
   let defensePanels = $derived<AxPanel[]>([
     axPanel("taken", "Damage Taken", "fa-solid fa-heart-crack", "least taken first",
@@ -692,7 +710,8 @@
     );
     return (defenseSupport.downs ?? [])
       .map((d) => {
-        const player = defensePlayers.find((p) => p.name === d.name);
+        const player = defensePlayers.find((p) => p.name === d.name && p.account === d.account)
+          ?? defensePlayers.find((p) => p.name === d.name);
         const match = fatal.find(
           (f) => f.player.name === d.name && Math.abs(f.time - d.time / 1000) < 1.5,
         );
@@ -800,76 +819,103 @@
 
   // ── Support score ──
   // Same shape as the defensive score: every component is normalised to the
-  // squad's best, so the weights mean what they say. A component nobody
-  // produced (CC on a breakbar-free fight) is dropped and the rest rescaled —
-  // keeping it would contribute its whole weight as zeros and shrink the scale,
-  // so a log with no breakbar phase capped the score at 70 while still
-  // presenting it as out of 100.
-  const SUPPORT_SCORE_TIP =
-    "Support score = 40% cleanses on allies + 30% breakbar damage (CC) + 20% revives + 10% boon " +
-    "strips, each measured against the squad's best. Categories nobody produced are left out " +
-    "and the rest rescaled to 100.";
+    // squad's best, so the weights mean what they say. A component nobody
+    // produced (CC on a breakbar-free fight) is dropped and the rest rescaled,
+    // so a log with no breakbar phase drops that weight and presents the rest
+    // as out of 100.
+    const SUPPORT_SCORE_TIP =
+      "Support score = 35% cleanses on allies + 30% breakbar damage (CC) + 20% revives + " +
+      "10% boon strips + 5% stun breaks, each measured against the squad's best. " +
+      "Categories nobody produced are left out and the rest rescaled to 100.";
 
-  let supportScore = $derived.by(() => {
-    const maxOf = (f: (p: SupportPlayerStat) => number) => Math.max(0, ...supportPlayers.map(f));
-    const parts = [
-      { w: 0.40, max: maxOf((p) => p.condiCleanse), v: (p: SupportPlayerStat) => p.condiCleanse },
-      { w: 0.30, max: maxOf((p) => p.breakbarDamage), v: (p: SupportPlayerStat) => p.breakbarDamage },
-      { w: 0.20, max: maxOf((p) => p.resurrects), v: (p: SupportPlayerStat) => p.resurrects },
-      { w: 0.10, max: maxOf((p) => p.boonStrips), v: (p: SupportPlayerStat) => p.boonStrips },
-    ].filter((x) => x.max > 0);
-    const total = parts.reduce((a, x) => a + x.w, 0);
-    return new Map(supportPlayers.map((p) => [
-      p.name,
-      total > 0
-        ? Math.round((100 / total) * parts.reduce((a, x) => a + x.w * (x.v(p) / x.max), 0))
-        : 0,
-    ] as const));
-  });
+    let supportScore = $derived.by(() => {
+      const maxOf = (f: (p: SupportPlayerStat) => number) => Math.max(0, ...supportPlayers.map(f));
+      const parts = [
+        { w: 0.35, max: maxOf((p) => p.condiCleanse), v: (p: SupportPlayerStat) => p.condiCleanse },
+        { w: 0.30, max: maxOf((p) => p.breakbarDamage), v: (p: SupportPlayerStat) => p.breakbarDamage },
+        { w: 0.20, max: maxOf((p) => p.resurrects), v: (p: SupportPlayerStat) => p.resurrects },
+        { w: 0.10, max: maxOf((p) => p.boonStrips), v: (p: SupportPlayerStat) => p.boonStrips },
+        { w: 0.05, max: maxOf((p) => p.stunBreak), v: (p: SupportPlayerStat) => p.stunBreak },
+      ].filter((x) => x.max > 0);
+      const total = parts.reduce((a, x) => a + x.w, 0);
+      return new Map(supportPlayers.map((p) => [
+        playerKey(p),
+        total > 0
+          ? Math.round((100 / total) * parts.reduce((a, x) => a + x.w * (x.v(p) / x.max), 0))
+          : 0,
+      ] as const));
+    });
 
-  let supportRanked = $derived.by(() =>
-    [...supportPlayers]
-      .sort((a, b) => (supportScore.get(b.name) ?? 0) - (supportScore.get(a.name) ?? 0)),
-  );
+    function supportActionCount(p: SupportPlayerStat): number {
+      return p.condiCleanse + p.resurrects + p.boonStrips + p.stunBreak;
+    }
 
-  let supportTop = $derived(supportRanked.slice(0, 3));
+    function supportEligible(p: SupportPlayerStat): boolean {
+      return p.breakbarDamage > 0 || supportActionCount(p) >= 2;
+    }
 
-  let supportHero = $derived.by<AxHeroCfg | null>(() => {
-    const p = supportTop[0];
-    if (!p) return null;
-    return {
-      player: p,
-      tier: "gold",
-      label: "Support MVP",
-      icon: "fa-hand-holding-heart",
-      quote: "Condition Control",
-      score: String(supportScore.get(p.name) ?? 0),
-      scoreLabel: "support score",
-      scoreTip: SUPPORT_SCORE_TIP,
-      rows: [
-        { label: "Cleanses", value: String(p.condiCleanse) },
-        { label: "Breakbar damage", value: fmt(p.breakbarDamage) },
-        { label: "Revives", value: `${p.resurrects} · ${p.resurrectTime.toFixed(1)}s` },
-      ],
-    };
-  });
+    let supportRanked = $derived.by(() =>
+      [...supportPlayers].sort((a, b) =>
+        (supportScore.get(playerKey(b)) ?? 0) - (supportScore.get(playerKey(a)) ?? 0)
+        || b.condiCleanse - a.condiCleanse
+        || b.breakbarDamage - a.breakbarDamage
+        || b.resurrects - a.resurrects
+        || b.boonStrips - a.boonStrips
+        || b.stunBreak - a.stunBreak
+        || a.name.localeCompare(b.name),
+      ),
+    );
 
-  let supportRunners = $derived.by<AxRunnerCfg[]>(() =>
-    ["silver", "bronze"].flatMap((tier, i): AxRunnerCfg[] => {
-      const p = supportTop[i + 1];
-      if (!p) return [];
-      return [{
+    let supportTop = $derived.by(() => {
+      const eligible = supportRanked.filter(supportEligible);
+      const pool = eligible.length > 0
+        ? eligible
+        : supportRanked.filter((p) => p.breakbarDamage > 0 || supportActionCount(p) > 0);
+      return pool.slice(0, 3);
+    });
+
+    let supportHero = $derived.by<AxHeroCfg | null>(() => {
+      const p = supportTop[0];
+      if (!p) return null;
+      const score = supportScore.get(playerKey(p)) ?? 0;
+      if (score <= 0) return null;
+      return {
         player: p,
-        tier,
-        score: String(supportScore.get(p.name) ?? 0),
+        tier: "gold",
+        label: "Support MVP",
+        icon: "fa-hand-holding-heart",
+        quote: "Condition Control",
+        score: String(score),
+        scoreLabel: "support score",
         scoreTip: SUPPORT_SCORE_TIP,
         rows: [
           { label: "Cleanses", value: String(p.condiCleanse) },
+          { label: "Breakbar damage", value: fmt(p.breakbarDamage) },
           { label: "Revives", value: `${p.resurrects} · ${p.resurrectTime.toFixed(1)}s` },
+          { label: "Stun breaks", value: String(p.stunBreak) },
         ],
-      }];
-    }),
-  );
+      };
+    });
+
+    let supportRunners = $derived.by<AxRunnerCfg[]>(() =>
+      ["silver", "bronze"].flatMap((tier, i): AxRunnerCfg[] => {
+        const p = supportTop[i + 1];
+        if (!p) return [];
+        const score = supportScore.get(playerKey(p)) ?? 0;
+        if (score <= 0) return [];
+        return [{
+          player: p,
+          tier,
+          score: String(score),
+          scoreTip: SUPPORT_SCORE_TIP,
+          rows: [
+            { label: "Cleanses", value: String(p.condiCleanse) },
+            { label: "Revives", value: `${p.resurrects} · ${p.resurrectTime.toFixed(1)}s` },
+            { label: "Stun breaks", value: String(p.stunBreak) },
+          ],
+        }];
+      }),
+    );
 
   let supportPanels = $derived<AxPanel[]>([
     axPanel("cleanses", "Cleanses", "fa-solid fa-droplet", "conditions removed from allies",
