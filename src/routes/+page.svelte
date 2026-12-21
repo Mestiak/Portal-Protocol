@@ -379,6 +379,11 @@
   // Wingman while still making the click feel responsive.
   let wingmanManualCooldown = $state<Record<string, number>>({});
   const WM_MANUAL_VERIFY_COOLDOWN_MS = 10000;
+  // Background re-check cadence for stuck queued logs, and how many to check
+  // per sweep. The per-log cooldown (2 min) is the real fairness limit; the
+  // sweep cap keeps one busy client from turning into a request storm.
+  const WM_AUTO_VERIFY_COOLDOWN_MS = 120000;
+  const WM_AUTO_VERIFY_MAX_PER_SWEEP = 3;
 
   // Serial retry queue: drains failed Wingman imports one at a time (with a gap)
   // so N clients recovering simultaneously don't stampede the server. Concurrency 1.
@@ -1210,7 +1215,7 @@
         if (wingmanUi[file_path] === "verifying") return;
         const now = Date.now();
         const cooldown = manual ? wingmanManualCooldown : verifyCooldown;
-        const cooldownMs = manual ? WM_MANUAL_VERIFY_COOLDOWN_MS : 120000;
+        const cooldownMs = manual ? WM_MANUAL_VERIFY_COOLDOWN_MS : WM_AUTO_VERIFY_COOLDOWN_MS;
         if (cooldown[file_path] && now - cooldown[file_path] < cooldownMs) {
           if (manual) showToast("Wingman is already being checked — give it a few seconds.", "default");
           return;
@@ -5821,11 +5826,21 @@ let groupedFeed = $derived.by(() => {
               !wingmanQueue.includes(h.file_path) &&
               wingmanUi[h.file_path] !== "verifying"
             );
-            const queuedToCheck = pendingWingman.filter((h) => h.wingman_status === "queued").slice(0, 3);
-            const inProgressToCheck = pendingWingman.filter((h) => h.wingman_status === "in_progress");
-            for (const h of [...queuedToCheck, ...inProgressToCheck]) {
-              verifyWingmanLog(h.file_path, false);
-            }
+            const now = Date.now();
+                  const dueWingman = pendingWingman.filter((h) => {
+                    const last = verifyCooldown[h.file_path];
+                    return !last || now - last >= WM_AUTO_VERIFY_COOLDOWN_MS;
+                  });
+                  // Oldest unchecked/least-recently-checked first, so a large queued batch
+                  // doesn't let the same first logs cycle while newer ones starve.
+                  const queuedToCheck = dueWingman
+                    .filter((h) => h.wingman_status === "queued")
+                    .sort((a, b) => (verifyCooldown[a.file_path] ?? 0) - (verifyCooldown[b.file_path] ?? 0))
+                    .slice(0, WM_AUTO_VERIFY_MAX_PER_SWEEP);
+                  const inProgressToCheck = dueWingman.filter((h) => h.wingman_status === "in_progress");
+                  for (const h of [...queuedToCheck, ...inProgressToCheck]) {
+                    verifyWingmanLog(h.file_path, false);
+                  }
       // On Hold failed logs: re-enqueue
       const pendingFailed = allHistory.filter((h) => h.status === "On Hold" && (!h.wingman_status || h.wingman_status === "failed") && !h.is_convergence && !h.is_story && !wingmanQueue.includes(h.file_path));
       for (const h of pendingFailed) enqueueWingmanRetry(h.file_path);
