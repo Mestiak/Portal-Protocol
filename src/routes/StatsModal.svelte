@@ -7,7 +7,9 @@
   import { extractMechanics, type MechanicReport } from "#lib/mechanicParser";
   import { extractPhaseStats, type PhaseStat } from "#lib/phaseStats";
   import { extractDefenseSupport, type DefenseSupportStats, type DefensePlayerStat, type SupportPlayerStat, type RecapSource } from "#lib/defenseSupport";
-  import { fmt, fmtPct, fmtTime } from "#lib/format";
+    import { ALL_BOONS, PHASE_BOON_META } from "#lib/boons";
+    import { STATS_CACHE_VERSION, buildStatsCache, type StatsCachePayload } from "#lib/statsCache";
+    import { fmt, fmtPct, fmtTime } from "#lib/format";
   import {
     mergeProviderSources,
     providerIconsForPlayer,
@@ -94,9 +96,8 @@
   // 31: Aetherblade Hideout CM Exposed applications and downs.
     // 32: Exposed rows carry the stack count before and after each application.
     // 33: defenseSupport gained conditionDamageTakenCount for direct-hit mitigation.
-    const STATS_CACHE_VERSION = 33;
 
-  let { permalink, bossName = "", bossIcon = "/bosses/unknown.png", localPath, external, onClose }: {
+      let { permalink, bossName = "", bossIcon = "/bosses/unknown.png", localPath, external, onClose }: {
     permalink: string;
     bossName?: string;
     bossIcon?: string;
@@ -267,21 +268,7 @@
   let sortDir = $state<"asc" | "desc">("desc");
 
   // Which boon columns are visible. Defaults per user spec.
-  const ALL_BOONS: { id: number; key: string; label: string; icon: string; default: boolean; stacks?: boolean }[] = [
-    { id: 1187,  key: "quickness",   label: "Quickness",   icon: "/boons/quickness.png",   default: true },
-    { id: 30328, key: "alacrity",    label: "Alacrity",    icon: "/boons/alacrity.png",    default: true },
-    { id: 717,   key: "protection",  label: "Protection",  icon: "/boons/protection.png",  default: true },
-    { id: 740,   key: "might",       label: "Might",       icon: "/boons/might.png",       default: true, stacks: true },
-    { id: 718,   key: "regeneration",label: "Regen",       icon: "/boons/regeneration.png",default: true },
-    { id: 725,   key: "fury",        label: "Fury",        icon: "/boons/fury.png",        default: true },
-    { id: 726,   key: "vigor",       label: "Vigor",       icon: "/boons/vigor.png",       default: true },
-    { id: 719,   key: "swiftness",   label: "Swiftness",   icon: "/boons/swiftness.png",   default: false },
-    { id: 743,   key: "aegis",       label: "Aegis",       icon: "/boons/aegis.png",       default: false },
-    { id: 1122,  key: "stability",   label: "Stability",   icon: "/boons/stability.png",   default: false },
-    { id: 26980, key: "resistance",  label: "Resistance",  icon: "/boons/resistance.png",  default: false },
-    { id: 873,   key: "resolution",  label: "Resolution",  icon: "/boons/resolution.png",  default: false },
-  ];
-  let visibleBoons = $state<Set<string>>(new Set(ALL_BOONS.filter(b => b.default).map(b => b.key)));
+    let visibleBoons = $state<Set<string>>(new Set(ALL_BOONS.filter(b => b.default).map(b => b.key)));
   let showBoonPicker = $state(false);
 
   // Column sizes (px) — user-adjustable via drag handles.
@@ -290,10 +277,8 @@
   });
 
   const BOON_BY_ID = new Map(ALL_BOONS.map(b => [b.id, b]));
-  // Boon metadata for the per-phase extractor (EI buff ids + stacking flags).
-  const PHASE_BOON_META = ALL_BOONS.map((b) => ({ id: b.id, name: b.label, stacks: b.stacks }));
 
-  function profIcon(profession: string): string {
+    function profIcon(profession: string): string {
     const p = (profession || "").toLowerCase().replace(/\s+/g, "");
     return `/professions/${p || "guardian"}.png`;
   }
@@ -964,16 +949,16 @@
     error = null;
     try {
       await invoke("run_local_ei_parse", { filePath: localPath });
-      const res = await invoke("get_local_log_full", { filePath: localPath }) as LogFull;
-      stats = res.stats;
-      phaseStats = extractPhaseStats(res.raw, PHASE_BOON_META);
-      defenseSupport = extractDefenseSupport(res.raw);
-      skillNames = ((res.raw as any)?.skillMap as Record<string, { name?: string; icon?: string }>) || {};
-      buffNames = ((res.raw as any)?.buffMap as Record<string, { name?: string }>) || {};
-      const mech = extractMechanics(res.raw, res.stats.boss_name);
-      mechanics = mech;
-      statsCache.set(localPath, { version: STATS_CACHE_VERSION, stats: res.stats, mechanics: mech, phases: phaseStats, defenseSupport, skillMap: (res.raw as any)?.skillMap, buffMap: (res.raw as any)?.buffMap });
-      try { await invoke("store_stats_cache", { filePath: localPath, data: { version: STATS_CACHE_VERSION, stats: res.stats, mechanics: mech, phases: phaseStats, defenseSupport, skillMap: (res.raw as any)?.skillMap, buffMap: (res.raw as any)?.buffMap } }); } catch (e) {}
+            const res = await invoke("get_local_log_full", { filePath: localPath }) as LogFull;
+            const cache = buildStatsCache(res.stats, res.raw);
+            stats = res.stats;
+            phaseStats = cache.phases;
+            defenseSupport = cache.defenseSupport;
+            skillNames = cache.skillMap ?? {};
+            buffNames = cache.buffMap ?? {};
+            mechanics = cache.mechanics;
+            statsCache.set(localPath, cache);
+            try { await invoke("store_stats_cache", { filePath: localPath, data: cache }); } catch (e) {}
     } catch (e: any) {
       error = typeof e === "string" ? e : (e?.message || "Failed to parse locally");
     } finally {
@@ -1246,7 +1231,7 @@
   // Module-level cache so reopening a log is instant. `skillMap`/`buffMap` ride
   // along because the recap feeds resolve skill names through them; without
   // them a cached open falls back to the source agent (the boss name).
-  const statsCache = new Map<string, { version?: number; stats: any; mechanics: any; phases?: PhaseStat[] | null; defenseSupport?: DefenseSupportStats | null; skillMap?: Record<string, { name?: string; icon?: string }>; buffMap?: Record<string, { name?: string }> }>();
+  const statsCache = new Map<string, StatsCachePayload>();
   // concurrent fetches to dps.report — on a flaky WiFi link a burst of large
   // (30MB+) responses can saturate the link and drop the connection.
   let inflight: Promise<unknown> | null = null;
@@ -1331,7 +1316,8 @@
         // Opening a different log resets the phase selection.
         selectedPhase = 0;
     const cachedMem = statsCache.get(cacheKey);
-    if (cachedMem && cachedMem.version === STATS_CACHE_VERSION) {
+            const needsLocalRevealedMerge = !!localPath && !!cachedMem?.mechanics && cachedMem.mechanics.revealedBreakers.length > 0;
+            if (cachedMem && cachedMem.version === STATS_CACHE_VERSION && !needsLocalRevealedMerge) {
       stats = cachedMem.stats;
       mechanics = cachedMem.mechanics;
       phaseStats = cachedMem.phases ?? null;
@@ -1351,7 +1337,8 @@
       if (statsCacheFile) {
         try {
           const cached = await invoke("load_stats_cache", { filePath: statsCacheFile }) as { stats: any; mechanics: any; phases?: PhaseStat[] | null; defenseSupport?: DefenseSupportStats | null; skillMap?: Record<string, { name?: string; icon?: string }>; buffMap?: Record<string, { name?: string }>; version?: number } | null;
-          if (cached && cached.version === STATS_CACHE_VERSION) {
+                    const cachedNeedsLocalRevealedMerge = !!localPath && !!cached?.mechanics && cached.mechanics.revealedBreakers.length > 0;
+                    if (cached && cached.version === STATS_CACHE_VERSION && !cachedNeedsLocalRevealedMerge) {
             stats = cached.stats;
             mechanics = cached.mechanics;
             phaseStats = cached.phases ?? null;
@@ -1391,11 +1378,11 @@
           return;
         }
         stats = res.stats;
-        phaseStats = extractPhaseStats(res.raw, PHASE_BOON_META);
-        defenseSupport = extractDefenseSupport(res.raw);
-        skillNames = ((res.raw as any)?.skillMap as Record<string, { name?: string; icon?: string }>) || {};
-        buffNames = ((res.raw as any)?.buffMap as Record<string, { name?: string }>) || {};
-        let mech = extractMechanics(res.raw, res.stats.boss_name);
+                phaseStats = extractPhaseStats(res.raw, PHASE_BOON_META);
+                defenseSupport = extractDefenseSupport(res.raw);
+                skillNames = (res.raw as any)?.skillMap ?? {};
+                buffNames = (res.raw as any)?.buffMap ?? {};
+                let mech = extractMechanics(res.raw, res.stats.boss_name);
         // If a local EVTC fallback is available, use it to fill in Revealed
         // source attribution that dps.report does not expose (skill/clone/
         // phantasm/enemy-attack source).
@@ -1459,10 +1446,11 @@
           // Local merge skipped — no error to surface.
         }
         mechanics = mech;
-        statsCache.set(cacheKey, { version: STATS_CACHE_VERSION, stats: res.stats, mechanics: mech, phases: phaseStats, defenseSupport, skillMap: (res.raw as any)?.skillMap, buffMap: (res.raw as any)?.buffMap });
-        if (statsCacheFile) {
-          try { await invoke("store_stats_cache", { filePath: statsCacheFile, data: { version: STATS_CACHE_VERSION, stats: res.stats, mechanics: mech, phases: phaseStats, defenseSupport, skillMap: (res.raw as any)?.skillMap, buffMap: (res.raw as any)?.buffMap } }); } catch (e) {}
-        }
+                const cache = buildStatsCache(res.stats, res.raw, mech, phaseStats, defenseSupport);
+                statsCache.set(cacheKey, cache);
+                if (statsCacheFile) {
+                  try { await invoke("store_stats_cache", { filePath: statsCacheFile, data: cache }); } catch (e) {}
+                }
         // Non-Cerus fights only get the Boon Uptime tab — skip Statistics.
         // Harvest Temple defaults to Revealed if break data is present.
         const isHT = mechanics && /harvest temple/i.test(res.stats.boss_name);

@@ -9478,6 +9478,10 @@ input:focus {
   background: #34d399;
   box-shadow: 0 0 20px #34d399;
 }
+.close-backup-icon.error {
+  background: #ef4444;
+  box-shadow: 0 0 20px rgba(239, 68, 68, 0.6);
+}
 .close-backup-spinner {
   color: var(--accent, #6366f1);
   filter: drop-shadow(0 0 6px var(--accent, #6366f1));
@@ -9490,6 +9494,9 @@ input:focus {
 }
 .close-backup-close {
   box-shadow: 0 0 12px rgba(239, 68, 68, 0.4);
+}
+.close-backup-actions {
+  justify-content: center;
 }
 @keyframes close-check-pop {
   from { transform: scale(0); opacity: 0; }

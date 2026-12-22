@@ -29,6 +29,7 @@
   import { PROFESSIONS, ELITE_SPEC_ICONS, SPEC_CORE, PROFESSION_GROUPS } from "../lib/professionData";
   import { APP_FONTS, DEFAULT_FONT_ID, fontStack, ensureGoogleFontsLink } from "../lib/fonts";
   import { soundEngine, type SoundId, type SoundSettings } from "../lib/soundEngine";
+  import { buildStatsCache } from "../lib/statsCache";
   import type { FormatterContext } from "../lib/logFormatter";
   import "../app.css";
 
@@ -252,6 +253,7 @@
   let max_upload_retries = $state<number>(3);
   let min_log_seconds = $state<number>(0);
   let log_cache_max_files = $state<number>(50);
+  let stats_cache_max_logs = $state<number>(50);
   let reduce_motion = $state(false);
   let hide_on_startup = $state(false);
   let compact_mode = $state(false);
@@ -284,9 +286,14 @@
     let modeBackfillResetArmed = $state(false);
     let modeBackfillStuckTimer: ReturnType<typeof setTimeout> | null = null;
   let showClearHistoryModal = $state(false);
+  let clearHistoryError = $state<string | null>(null);
   let showCloseBackupModal = $state(false);
-  let isClosing = $state(false);
-  let closeBackupDone = $state(false);
+    let isClosing = $state(false);
+    let closeBackupDone = $state(false);
+    let closeBackupError = $state<string | null>(null);
+    let closeBackupEmpty = $state(false);
+    let closeBackupRetrying = $state(false);
+    let closeBackupTimer: ReturnType<typeof setTimeout> | null = null;
   let html_cache_max_files = $state<number>(50);
   let htmlCacheSize = $state<number>(0);
   let htmlCacheCount = $state<number>(0);
@@ -5763,32 +5770,96 @@ let groupedFeed = $derived.by(() => {
     }
   });
 
-  onMount(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem("wingmanQueue") || "[]");
-      if (Array.isArray(saved) && saved.length) wingmanQueue = saved;
-    } catch {}
-    invoke("check_bundled_ei").catch((e) => {
-      console.error("Bundled EI check failed:", e);
-    });
-    // Auto-backup + checkpoint on close: show a brief modal so the user sees it.
-    try {
-      const appWindow = getCurrentWindow();
-      appWindow.onCloseRequested(async (event) => {
-        if (isClosing) return;
-        event.preventDefault();
-        isClosing = true;
+  async function runCloseBackup() {
+      if (closeBackupRetrying) return;
+      closeBackupRetrying = true;
+      closeBackupDone = false;
+      closeBackupError = null;
+      closeBackupEmpty = false;
+      showCloseBackupModal = true;
+      try {
+        const timeout = new Promise<never>((_, reject) => {
+          closeBackupTimer = setTimeout(
+            () => reject(new Error("Backup timed out after 5 seconds.")),
+            5000,
+          );
+        });
+        const result = await Promise.race([
+          invoke<[boolean, string]>("auto_backup_if_stale", {
+            days: 0,
+            keep: 7,
+            force: true,
+          }),
+          timeout,
+        ]);
+        if (closeBackupTimer) {
+          clearTimeout(closeBackupTimer);
+          closeBackupTimer = null;
+        }
+        if (result[0]) {
+          closeBackupDone = true;
+        } else if (result[1] === "no history.db") {
+          closeBackupDone = true;
+          closeBackupEmpty = true;
+        } else {
+          closeBackupError = result[1] || "Backup did not complete.";
+        }
+      } catch (e) {
+        if (closeBackupTimer) {
+          clearTimeout(closeBackupTimer);
+          closeBackupTimer = null;
+        }
+        console.error("[close] backup failed/timed out", e);
+        closeBackupError = e instanceof Error ? e.message : String(e);
+      } finally {
+        closeBackupRetrying = false;
+      }
+    }
+
+    function cancelCloseBackup() {
+      if (closeBackupRetrying) return;
+      if (closeBackupTimer) {
+        clearTimeout(closeBackupTimer);
+        closeBackupTimer = null;
+      }
+      showCloseBackupModal = false;
+      closeBackupDone = false;
+      closeBackupError = null;
+      closeBackupEmpty = false;
+      isClosing = false;
+    }
+
+    async function finishClose() {
+      try {
+        await invoke("force_close_window");
+      } catch (e) {
+        console.error("[close] force_close_window failed", e);
+        closeBackupError = "Could not close the app. Try again.";
         closeBackupDone = false;
-        showCloseBackupModal = true;
-        try {
-          await Promise.race([
-            invoke("auto_backup_if_stale", { days: 1, keep: 7 }),
-            new Promise((_, reject) => setTimeout(() => reject(new Error("backup timeout")), 5000)),
-          ]);
-        } catch (e) { console.error("[close] auto backup failed/timed out", e); }
-        closeBackupDone = true;
+      }
+    }
+
+    onMount(() => {
+      try {
+        const saved = JSON.parse(localStorage.getItem("wingmanQueue") || "[]");
+        if (Array.isArray(saved) && saved.length) wingmanQueue = saved;
+      } catch {}
+      invoke("check_bundled_ei").catch((e) => {
+        console.error("Bundled EI check failed:", e);
       });
-    } catch (e) { console.error("close handler failed", e); }
+      // Back up before closing and keep the backup modal open until it succeeds.
+      try {
+        const appWindow = getCurrentWindow();
+        appWindow.onCloseRequested(async (event) => {
+          if (isClosing) {
+            event.preventDefault();
+            return;
+          }
+          event.preventDefault();
+          isClosing = true;
+          await runCloseBackup();
+        });
+      } catch (e) { console.error("close handler failed", e); }
       // Show migration toast if a history.json → SQLite migration ran this launch.
       invoke<number>("get_migration_count").then((n) => {
         if (n > 0) {
@@ -5934,10 +6005,62 @@ let groupedFeed = $derived.by(() => {
       await reseedFeed();
       loadCaptureSession();
 
+      // Prewarm the compact Stats payload immediately after EI finishes parsing, one
+      // log at a time. The queue keeps a burst of large EI JSONs from saturating
+      // the UI while a batch uploads.
+      const statsPrewarmQueue = new Set<string>();
+      const statsPrewarmed = new Set<string>();
+      let statsPrewarmDraining = false;
+
+      async function prewarmStatsCache(filePath: string) {
+        if (statsPrewarmed.has(filePath) || deletedPaths.has(filePath)) return;
+        try {
+          const res = await invoke("get_local_log_full", { filePath }) as any;
+          if (!res?.raw || !res?.stats) return;
+          const cache = buildStatsCache(res.stats, res.raw);
+          // Local logs with Revealed events need the local source merge that
+          // the modal performs after loading raw EI; skip the prewarm so the
+          // cached payload isn't served without that enrichment.
+          if (cache.mechanics && cache.mechanics.revealedBreakers.length > 0) return;
+          await invoke("store_stats_cache", { filePath, data: cache });
+          statsPrewarmed.add(filePath);
+        } catch (e) {
+          console.warn("Stats cache prewarm failed", filePath, e);
+        }
+      }
+
+      async function drainStatsPrewarmQueue() {
+        if (statsPrewarmDraining) return;
+        statsPrewarmDraining = true;
+        try {
+          while (statsPrewarmQueue.size > 0) {
+            const filePath = statsPrewarmQueue.values().next().value as string;
+            statsPrewarmQueue.delete(filePath);
+            await prewarmStatsCache(filePath);
+          }
+        } finally {
+          statsPrewarmDraining = false;
+          void refreshCacheSize();
+        }
+      }
+
+      function queueStatsPrewarm(filePath: string) {
+        if (!filePath || statsPrewarmed.has(filePath) || statsPrewarmQueue.has(filePath)) return;
+        statsPrewarmQueue.add(filePath);
+        void drainStatsPrewarmQueue();
+      }
+
       unlistenUpload = await listen<UploadRecord>("upload-status", (event) => {
               const r = event.payload;
                       // Ignore re-emissions of paths the user deleted from the feed.
                       if (deletedPaths.has(r.file_path)) return;
+
+                      // EI finished parsing: build the compact Stats payload now so
+                      // the next Stats open is instant. Queued one at a time.
+                      if ((r as any).ei_done === true && r.file_path && r.status !== "Skipped") {
+                        queueStatsPrewarm(r.file_path);
+                      }
+
 
                       // Keep the queue drawer's skip reason in sync with the
                       // upload-status detail (e.g. "Min fight: 7.0s (limit 10s)").
@@ -6538,6 +6661,7 @@ let groupedFeed = $derived.by(() => {
           max_upload_retries,
           min_log_seconds,
           log_cache_max_files,
+          stats_cache_max_logs,
           html_cache_max_files,
           reduce_motion,
           hide_on_startup,
@@ -6917,6 +7041,7 @@ async function testWebhook(wh: any) {
       max_upload_retries = config.max_upload_retries ?? 3;
       min_log_seconds = config.min_log_seconds ?? 0;
       log_cache_max_files = config.log_cache_max_files ?? 50;
+      stats_cache_max_logs = config.stats_cache_max_logs ?? 50;
       html_cache_max_files = config.html_cache_max_files ?? 50;
       reduce_motion = config.reduce_motion ?? false;
       hide_on_startup = config.hide_on_startup ?? false;
@@ -6944,9 +7069,9 @@ async function testWebhook(wh: any) {
       configLoaded = true;
       refreshCacheSize();
       // Daily rolling backup of history.db (keeps last 7).
-      invoke("auto_backup_if_stale", { days: 1, keep: 7 })
-        .then((res: any) => { if (res && res[0]) showToast(`Database backed up: ${res[1]}`, "success"); })
-        .catch(() => {});
+            invoke("auto_backup_if_stale", { days: 1, keep: 7, force: false })
+              .then((res: any) => { if (res && res[0]) showToast(`Database backed up: ${res[1]}`, "success"); })
+              .catch((e) => console.error("[mount] auto backup failed:", e));
     } catch (e) {
       console.error("Failed to load config:", e);
       // Don't set configLoaded = true on failure, otherwise autosave will
@@ -7018,6 +7143,7 @@ async function testWebhook(wh: any) {
           max_upload_retries,
           min_log_seconds,
           log_cache_max_files,
+          stats_cache_max_logs,
           html_cache_max_files,
           reduce_motion,
           hide_on_startup,
@@ -7057,15 +7183,20 @@ async function testWebhook(wh: any) {
   }
 
   function formatSize(bytes: number): string {
-    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${bytes} Bytes`;
+    if (bytes < 1000) return `${bytes} Bytes`;
+    const units = ["KB", "MB", "GB", "TB"];
+    let value = bytes / 1000;
+    let unit = 0;
+    while (value >= 1000 && unit < units.length - 1) {
+      value /= 1000;
+      unit += 1;
+    }
+    return `${value.toFixed(1)} ${units[unit]}`;
   }
 
   async function refreshCacheSize() {
     try {
-      const res = await invoke("get_ei_cache_size") as [number, number];
+      const res = await invoke("get_stats_cache_size") as [number, number];
       if (Array.isArray(res)) {
         statsCacheSize = res[0] ?? 0;
         statsCacheCount = res[1] ?? 0;
@@ -7265,11 +7396,10 @@ async function testWebhook(wh: any) {
     }
   }
 
-  async function confirmPurgeLogCache() {
+  async function confirmPurgeStatsCache() {
     showClearCacheModal = false;
     try {
-      await invoke("clear_ei_cache");
-      await invoke("clear_log_cache");
+      await invoke("clear_stats_cache");
       await refreshCacheSize();
       showToast("Stats cache cleared successfully!", "success");
     } catch (e) {
@@ -7278,22 +7408,32 @@ async function testWebhook(wh: any) {
   }
 
   function openClearHistoryModal() {
-    if (historyCacheCount > 0) {
-      showClearHistoryModal = true;
+      if (historyCacheCount > 0) {
+        clearHistoryError = null;
+        showClearHistoryModal = true;
+      }
     }
-  }
 
-  async function confirmPurgeHistoryCache() {
-    showClearHistoryModal = false;
-    try {
-      await invoke("clear_history_cache");
-      await loadFullHistory();
-      await refreshCacheSize();
-      showToast("Analytics & History cache cleared successfully!", "success");
-    } catch (e) {
-      showToast(`Failed to clear history: ${e}`);
+    async function confirmPurgeHistoryCache() {
+      clearHistoryError = null;
+      let backupPath: string;
+      try {
+        backupPath = await invoke<string>("backup_history_db");
+      } catch (e) {
+        clearHistoryError = `Backup failed — history was not cleared: ${e}`;
+        return;
+      }
+
+      showClearHistoryModal = false;
+      try {
+        await invoke("clear_history_cache");
+        await loadFullHistory();
+        await refreshCacheSize();
+        showToast(`History cleared. Backup saved: ${backupPath}`, "success");
+      } catch (e) {
+        showToast(`History purge failed after backup: ${e}. Backup: ${backupPath}`, "default");
+      }
     }
-  }
 
   function openClearHtmlCacheModal() {
     if (htmlCacheCount > 0) {
@@ -9695,7 +9835,7 @@ async function testWebhook(wh: any) {
                 <div>
                   <div style="font-size: 13px; font-weight: 600; color: var(--text);">Stats Log Cache</div>
                   <div class="tabular-nums" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
-                    {formatSize(statsCacheSize)} accumulated across {statsCacheCount} cached files
+                    {formatSize(statsCacheSize)} cached across {statsCacheCount} logs
                   </div>
                 </div>
                 <button
@@ -9709,21 +9849,52 @@ async function testWebhook(wh: any) {
                 </button>
               </div>
               <span style="font-size: 10px; color: var(--text-muted); display: block; margin-left: 4px;">
-                Parsed logs are kept locally so the Stats button opens instantly. Clearing the cache frees disk space; those logs are re-parsed or re-downloaded the next time you open them.
+                Compact Stats payloads are cached so the Stats button opens instantly. Clearing this cache removes only those payloads; log files and raw EI data stay, and Stats rebuilds on the next open.
               </span>
             </div>
 
-            <!-- Slider: how many cached files to keep -->
+            <!-- Slider: how many parsed EI files to keep (Stats payloads are capped separately below) -->
             <div style="display: flex; flex-direction: column; gap: 6px;">
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;">
                 <div style="display: flex; align-items: center; gap: 8px;">
-                  <div style="font-size: 13px; font-weight: 600; color: var(--text);">Max Cached Files to Keep</div>
-                  <span class="custom-tooltip-container" aria-label="How many cached files the app keeps on disk for instant Stats re-opening. Each log can use two files (its parsed result and its Stats payload), so this counts files, not logs. Older files are auto-deleted. Set higher to keep more history at hand; lower to save space. 0 = keep all (unbounded).">
+                  <div style="font-size: 13px; font-weight: 600; color: var(--text);">Max Cached Parsed Files to Keep</div>
+                  <span class="custom-tooltip-container" aria-label="How many cached EI JSON files the app keeps for local re-parsing. Stats payloads have their own log-based limit below.">
                     <i class="fa-solid fa-circle-info" style="font-size: 11px; color: var(--text-muted); cursor: help;"></i>
-                    <span class="custom-tooltip custom-tooltip-box">How many cached files the app keeps on disk for instant Stats re-opening. Each log can use two files (its parsed result and its Stats payload), so this counts <b>files, not logs</b>. Older files are auto-deleted to free space. Higher = keep more history ready; lower = save disk. <b>0 = keep everything</b> (unbounded).</span>
+                    <span class="custom-tooltip custom-tooltip-box">How many cached EI JSON files the app keeps for local re-parsing. This counts <b>files, not Stats logs</b>. Stats payloads have their own limit in the next slider. Older files are auto-deleted. Higher = keep more history ready; lower = save disk. <b>0 = keep everything</b> (unbounded).</span>
                   </span>
                 </div>
                 <span class="tabular-nums" style="font-size: 12px; color: var(--accent); font-weight: 600;">{log_cache_max_files === 0 ? 'Unlimited' : log_cache_max_files + ' files'}</span>
+              </div>
+            <div style="display: flex; align-items: center; gap: 12px; padding: 0 4px;">
+            <span style="font-size: 10px; color: var(--text-muted);">Off</span>
+            <input
+            type="range"
+            min="0"
+            max="200"
+            step="5"
+            bind:value={log_cache_max_files}
+            onchange={async () => { await persistConfig(); try { await invoke('prune_log_cache'); await refreshCacheSize(); } catch (e) { console.error('prune_log_cache failed', e); } }}
+            style="flex: 1; accent-color: var(--accent); cursor: pointer;"
+            title="Number of cached files to retain (0 = unlimited)"
+            />
+            <span style="font-size: 10px; color: var(--text-muted);">200</span>
+            </div>
+            <span style="font-size: 10px; color: var(--text-muted); display: block; margin-left: 4px;">
+            Changing this prunes older cached parsed files immediately. It does not include the compact Stats payloads; those follow the Max Stats Logs to Keep limit.
+            </span>
+            </div>
+
+            <!-- Slider: how many Stats payloads (logs) to keep -->
+            <div style="display: flex; flex-direction: column; gap: 6px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <div style="font-size: 13px; font-weight: 600; color: var(--text);">Max Stats Logs to Keep</div>
+                  <span class="custom-tooltip-container" aria-label="How many logs the app keeps a compact Stats cache for. Oldest caches are evicted when a new log is parsed or opened. 0 = keep all (unbounded).">
+                    <i class="fa-solid fa-circle-info" style="font-size: 11px; color: var(--text-muted); cursor: help;"></i>
+                    <span class="custom-tooltip custom-tooltip-box">How many logs the app keeps an instant-open Stats payload for. When a new log pushes the count past this limit, the oldest caches are deleted to make room. This counts <b>logs</b>, not cache files. Set higher to keep more history at hand; lower to save disk. <b>0 = keep everything</b> (unbounded).</span>
+                  </span>
+                </div>
+                <span class="tabular-nums" style="font-size: 12px; color: var(--accent); font-weight: 600;">{stats_cache_max_logs === 0 ? 'Unlimited' : stats_cache_max_logs + ' logs'}</span>
               </div>
               <div style="display: flex; align-items: center; gap: 12px; padding: 0 4px;">
                 <span style="font-size: 10px; color: var(--text-muted);">Off</span>
@@ -9732,15 +9903,15 @@ async function testWebhook(wh: any) {
                   min="0"
                   max="200"
                   step="5"
-                  bind:value={log_cache_max_files}
-                  onchange={async () => { await persistConfig(); try { await invoke('prune_log_cache'); await refreshCacheSize(); } catch (e) { console.error('prune_log_cache failed', e); } }}
+                  bind:value={stats_cache_max_logs}
+                  onchange={async () => { await persistConfig(); try { await invoke('prune_stats_cache'); await refreshCacheSize(); } catch (e) { console.error('prune_stats_cache failed', e); } }}
                   style="flex: 1; accent-color: var(--accent); cursor: pointer;"
-                  title="Number of cached files to retain (0 = unlimited)"
+                  title="Number of logs with a Stats payload to retain (0 = unlimited)"
                 />
                 <span style="font-size: 10px; color: var(--text-muted);">200</span>
               </div>
               <span style="font-size: 10px; color: var(--text-muted); display: block; margin-left: 4px;">
-                Changing this prunes older cached logs immediately. The Stats button still works for any log — it just re-fetches from dps.report when not cached.
+                The Stats prewarm during upload fills this cache. Lowering the limit removes the oldest Stats payloads immediately; raising it keeps the existing payloads.
               </span>
             </div>
 
@@ -9847,8 +10018,8 @@ async function testWebhook(wh: any) {
                 </button>
               </div>
               <span style="font-size: 10px; color: var(--text-muted); display: block; margin-top: 4px;">
-                Optimize DB compacts the file after bulk deletes. Rebuild Index rebuilds search indexes. Check Integrity verifies the database. Backup DB copies history.db to your config folder.
-              </span>
+                              Optimize DB runs VACUUM and reclaims free space. Rebuild Index rebuilds database indexes. Check Integrity runs PRAGMA integrity_check. Backup DB writes a verified copy to history_backups/manual. Automatic launch/close backups go to history_backups/auto and keep the last 7. Clear History creates a manual backup first and stops if that backup fails.
+                            </span>
             </div>
 
             <!-- CM / LCM / Quick Play backfill -->
@@ -10958,7 +11129,7 @@ async function testWebhook(wh: any) {
         <span class="confirm-modal-icon danger"><i class="fa-solid fa-triangle-exclamation"></i></span>
         <div>
           <h3 class="confirm-modal-title">Clear Stats Log Cache?</h3>
-          <p class="confirm-modal-sub">This action will delete {statsCacheCount} cached files ({formatSize(statsCacheSize)}).</p>
+          <p class="confirm-modal-sub">This action will delete the Stats payload for {statsCacheCount} logs ({formatSize(statsCacheSize)}).</p>
         </div>
       </div>
       <div class="confirm-modal-body">
@@ -10968,7 +11139,7 @@ async function testWebhook(wh: any) {
         <button type="button" class="confirm-btn cancel" onclick={() => (showClearCacheModal = false)}>
           Cancel
         </button>
-        <button type="button" class="confirm-btn danger" onclick={confirmPurgeLogCache}>
+        <button type="button" class="confirm-btn danger" onclick={confirmPurgeStatsCache}>
           <i class="fa-solid fa-trash-can" style="margin-right: 4px;"></i> Clear Cache
         </button>
       </div>
@@ -10994,47 +11165,103 @@ async function testWebhook(wh: any) {
         </div>
       </div>
       <div class="confirm-modal-body">
-        <p>This action will completely empty your local history database (`history.json`). Your Analytics Dashboard graphs, wipe statistics, and the History Log list will be cleared. This action cannot be undone.</p>
-      </div>
-      <div class="confirm-modal-actions">
-        <button type="button" class="confirm-btn cancel" onclick={() => (showClearHistoryModal = false)}>
-          Cancel
-        </button>
-        <button type="button" class="confirm-btn danger" onclick={confirmPurgeHistoryCache}>
-          <i class="fa-solid fa-trash-can" style="margin-right: 4px;"></i> Purge History
-        </button>
-      </div>
+              <p>This action will completely empty your local history database (`history.db`). Before purging, the app creates a backup in <code>history_backups/manual</code>. If that backup fails, the purge will stop. Your Analytics Dashboard graphs, wipe statistics, and the History Log list will be cleared. This action cannot be undone.</p>
+              {#if clearHistoryError}
+                <p style="color: #fca5a5; margin-top: 8px;">{clearHistoryError}</p>
+              {/if}
+            </div>
+            <div class="confirm-modal-actions">
+              <button type="button" class="confirm-btn cancel" onclick={() => { showClearHistoryModal = false; clearHistoryError = null; }}>
+                Cancel
+              </button>
+              <button type="button" class="confirm-btn danger" onclick={confirmPurgeHistoryCache}>
+                <i class="fa-solid fa-trash-can" style="margin-right: 4px;"></i> Purge History
+              </button>
+            </div>
     </div>
   </div>
 {/if}
 
 {#if showCloseBackupModal}
-  <div class="confirm-modal-overlay" role="dialog" aria-modal="true" aria-label="Backing up database" transition:fade={{ duration: 150 }}>
-    <div class="confirm-modal-card close-backup-card" transition:scale={{ duration: 200, start: 0.9 }} style={closeBackupDone ? "min-height:160px;" : ""}>
-      <div class="confirm-modal-head" style={closeBackupDone ? "flex:1;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:12px;" : ""}>
-        <span class="confirm-modal-icon close-backup-icon" class:done={closeBackupDone} style={closeBackupDone ? "margin-bottom:4px;width:44px;height:44px;font-size:20px;" : ""}><i class="fa-solid fa-database"></i></span>
+  <div
+    class="confirm-modal-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-label={closeBackupError ? "Backup failed" : closeBackupDone ? "Backup complete" : "Backing up database"}
+    transition:fade={{ duration: 150 }}
+  >
+    <div
+      class="confirm-modal-card close-backup-card"
+      transition:scale={{ duration: 200, start: 0.9 }}
+      style={closeBackupDone || closeBackupError ? "min-height:160px;" : ""}
+    >
+      <div
+        class="confirm-modal-head"
+        style={closeBackupDone || closeBackupError
+          ? "flex:1;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:12px;"
+          : ""}
+      >
+        <span
+          class="confirm-modal-icon close-backup-icon"
+          class:done={closeBackupDone}
+          class:error={closeBackupError}
+          style={closeBackupDone || closeBackupError
+            ? "margin-bottom:4px;width:44px;height:44px;font-size:20px;"
+            : ""}
+        >
+          <i class={closeBackupError ? "fa-solid fa-triangle-exclamation" : "fa-solid fa-database"}></i>
+        </span>
         <div>
-          <h3 class="confirm-modal-title">{closeBackupDone ? "Backup completed" : "Backing up database…"}</h3>
-          <p class="confirm-modal-sub">{closeBackupDone ? "You're safe to close the app." : "Checkpointing and saving a backup. Please wait."}</p>
+          <h3 class="confirm-modal-title">
+            {closeBackupError
+              ? "Backup did not complete"
+              : closeBackupDone
+                ? closeBackupEmpty
+                  ? "Nothing to back up"
+                  : "Backup completed"
+              : "Backing up database…"}
+          </h3>
+          <p class="confirm-modal-sub">
+            {closeBackupError
+              ? "Your history is safe. The app is still open — fix the backup and retry, or cancel closing."
+              : closeBackupDone
+                ? closeBackupEmpty
+                  ? "No history database was found. Nothing to back up."
+                  : "You're safe to close the app."
+              : "Creating a fresh backup. Please wait."}
+          </p>
         </div>
       </div>
       <div class="confirm-modal-body">
-        {#if !closeBackupDone}
+        {#if closeBackupError}
+          <p style="color: #fca5a5;">{closeBackupError}</p>
+        {:else if !closeBackupDone}
           <div style="display:flex;align-items:center;gap:10px;">
             <i class="fa-solid fa-spinner fa-spin close-backup-spinner"></i>
             <span>Working…</span>
           </div>
-        {/if}
-      </div>
-      {#if closeBackupDone}
-        <div class="confirm-modal-actions" transition:fade={{ duration: 200, delay: 100 }} style="justify-content:center;">
-          <button type="button" class="confirm-btn danger close-backup-close" onclick={() => invoke("force_close_window").catch((e) => console.error(e))}>
-            <i class="fa-solid fa-xmark" style="margin-right: 4px;"></i> Close
-          </button>
-        </div>
-      {/if}
-    </div>
-  </div>
+        {:else if closeBackupEmpty}
+                  <p>No history database was found, so there was nothing to back up.</p>
+                {/if}
+              </div>
+              <div class="confirm-modal-actions close-backup-actions">
+                {#if closeBackupError}
+                  <button type="button" class="confirm-btn cancel" onclick={cancelCloseBackup} disabled={closeBackupRetrying}>
+                    Cancel close
+                  </button>
+                  <button type="button" class="confirm-btn" onclick={runCloseBackup} disabled={closeBackupRetrying}>
+                    {closeBackupRetrying ? "Retrying…" : "Try again"}
+                  </button>
+                {:else if closeBackupDone}
+                  <button type="button" class="confirm-btn danger close-backup-close" onclick={finishClose}>
+                    <i class="fa-solid fa-xmark" style="margin-right: 4px;"></i> Close
+                  </button>
+                {:else}
+                  <button type="button" class="confirm-btn" disabled>Working…</button>
+                {/if}
+              </div>
+            </div>
+          </div>
 {/if}
 
 {#if showClearHtmlCacheModal}

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -6723,19 +6723,110 @@ pub async fn check_history_db_integrity(app: AppHandle) -> Result<bool, String> 
     Ok(result.eq_ignore_ascii_case("ok"))
 }
 
-/// Auto-backup history.db if the last backup is older than `days` days.
-/// Keeps at most `keep` backups (newest first). Returns (backed_up, path_or_reason).
+/// Create a unique backup path in `dir` without overwriting an existing file.
+fn make_backup_path(dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create backup folder: {e}"))?;
+    for _ in 0..100 {
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let nonce = Utc::now().timestamp_micros();
+        let path = dir.join(format!("history-{stamp}-{nonce}.db"));
+        if !path.exists() {
+            return Ok(path);
+        }
+    }
+    Err("could not create a unique backup filename".to_string())
+}
+
+/// Write a consistent, verified copy of `src` to `dest`.
+///
+/// SQLite's online backup API reads the live database, including WAL content,
+/// and can run while writers are active. The copy is written to a temp file,
+/// checked with `PRAGMA integrity_check`, and only then renamed into place, so
+/// a failed or partial backup never replaces a good backup.
+fn backup_sqlite_file(src: &Path, dest: &Path) -> Result<(), String> {
+    if !src.exists() {
+        return Err("history.db does not exist".to_string());
+    }
+    let tmp = dest.with_file_name(format!(
+        ".{}.tmp-{}",
+        dest.file_name().and_then(|s| s.to_str()).unwrap_or("history.db"),
+        Utc::now().timestamp_micros()
+    ));
+    let _ = fs::remove_file(&tmp);
+
+    let result = (|| -> Result<(), String> {
+            let src_conn = rusqlite::Connection::open(src)
+                .map_err(|e| format!("open history.db: {e}"))?;
+            src_conn
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(|e| format!("set backup busy timeout: {e}"))?;
+            let mut dst_conn = rusqlite::Connection::open(&tmp)
+                .map_err(|e| format!("create backup temp file: {e}"))?;
+            dst_conn
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(|e| format!("set backup busy timeout: {e}"))?;
+            {
+                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
+                    .map_err(|e| format!("start backup: {e}"))?;
+                backup
+                    .run_to_completion(100, Duration::from_millis(0), None)
+                    .map_err(|e| format!("run backup: {e}"))?;
+            }
+            drop(dst_conn);
+
+            let verify = rusqlite::Connection::open(&tmp)
+                .map_err(|e| format!("open backup for verification: {e}"))?;
+            let mut stmt = verify
+                .prepare("PRAGMA integrity_check")
+                .map_err(|e| format!("verify backup: {e}"))?;
+            let mut rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("verify backup: {e}"))?;
+            let mut ok = true;
+            let mut first_error = String::new();
+            while let Some(row) = rows.next() {
+                let result = row.map_err(|e| format!("verify backup: {e}"))?;
+                if !result.eq_ignore_ascii_case("ok") {
+                    ok = false;
+                    if first_error.is_empty() {
+                        first_error = result;
+                    }
+                }
+            }
+            if !ok {
+                return Err(format!("backup verification failed: {first_error}"));
+            }
+            Ok(())
+        })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("install backup: {e}")
+    })?;
+    Ok(())
+}
+
+/// Auto-backup history.db if the last auto backup is older than `days` days,
+/// or when `force` is true. Keeps at most `keep` auto backups (newest first);
+/// manual backups are stored separately and are never pruned.
+/// Returns (backed_up, path_or_reason).
 #[tauri::command]
 pub async fn auto_backup_if_stale(
     app: AppHandle,
     days: u64,
     keep: usize,
+    force: bool,
 ) -> Result<(bool, String), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let backup_dir = dir.join("history_backups");
+    let backup_dir = dir.join("history_backups").join("auto");
     std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
 
-    // Find newest backup mtime.
+    // Find newest auto backup mtime.
     let mut newest: Option<std::time::SystemTime> = None;
     if let Ok(entries) = std::fs::read_dir(&backup_dir) {
         for e in entries.flatten() {
@@ -6762,25 +6853,18 @@ pub async fn auto_backup_if_stale(
         }
     };
 
-    if !stale {
+    if !force && !stale {
         // Still prune to retention.
         prune_backups(&backup_dir, keep);
         return Ok((false, "backup up to date".into()));
-    }
-
-    // Checkpoint WAL first for consistency.
-    if let Ok(conn) = crate::db::open_db(&app) {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     let src = crate::db::get_db_path(&app);
     if !src.exists() {
         return Ok((false, "no history.db".into()));
     }
-    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let dest = backup_dir.join(format!("history-{}.db", ts));
-    std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
-
+    let dest = make_backup_path(&backup_dir)?;
+    backup_sqlite_file(&src, &dest).map_err(|e| format!("backup failed: {e}"))?;
     prune_backups(&backup_dir, keep);
     Ok((true, dest.display().to_string()))
 }
@@ -6815,7 +6899,8 @@ pub async fn force_close_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy history.db (+wal) to a timestamped backup file; returns the path.
+/// Create a consistent, verified backup of history.db and return its path.
+/// Manual backups are kept in history_backups/manual and are not pruned.
 #[tauri::command]
 pub async fn backup_history_db(app: AppHandle) -> Result<String, String> {
     let src = crate::db::get_db_path(&app);
@@ -6823,15 +6908,9 @@ pub async fn backup_history_db(app: AppHandle) -> Result<String, String> {
         return Err("history.db does not exist".into());
     }
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let backup_dir = dir.join("history_backups");
-    std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
-    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let dest = backup_dir.join(format!("history-{}.db", ts));
-    // Checkpoint WAL into main db first so the copy is consistent.
-    if let Ok(conn) = crate::db::open_db(&app) {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    }
-    std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+    let backup_dir = dir.join("history_backups").join("manual");
+    let dest = make_backup_path(&backup_dir)?;
+    backup_sqlite_file(&src, &dest).map_err(|e| format!("backup failed: {e}"))?;
     Ok(dest.display().to_string())
 }
 /// returns both the raw JSON (for the in-browser mechanic parser) and the
@@ -8137,5 +8216,59 @@ pub async fn backfill_dps_history(app: AppHandle) -> Result<usize, String> {
     }
 
     let _ = app.emit("backfill_complete", updated_count);
-    Ok(updated_count)
-}
+        Ok(updated_count)
+    }
+
+    #[cfg(test)]
+    mod backup_tests {
+        use super::backup_sqlite_file;
+use rusqlite::Connection;
+                use std::path::PathBuf;
+                use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn test_dir(_name: &str) -> PathBuf {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "pp-backup-test-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn backup_includes_wal_and_passes_integrity_check() {
+            let dir = test_dir("wal");
+            let src = dir.join("history.db");
+            let keeper = Connection::open(&src).unwrap();
+            keeper
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE history(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+                     INSERT INTO history(value) VALUES ('one');
+                     INSERT INTO history(value) VALUES ('two');",
+                )
+                .unwrap();
+
+            // Keep the source connection open so the rows can still be in the WAL.
+            let dest = dir.join("backup.db");
+            backup_sqlite_file(&src, &dest).unwrap();
+
+            let check = Connection::open(&dest).unwrap();
+            let count: i64 = check
+                .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 2);
+
+            let integrity: String = check
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+
+            drop(keeper);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }

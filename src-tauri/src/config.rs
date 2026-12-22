@@ -278,11 +278,16 @@ pub struct AppConfig {
     /// 0 = disabled (never skip on duration).
     #[serde(default)]
     pub min_log_seconds: f64,
-    /// Max number of parsed-log cache files kept on disk (the "dps.report Log
-    /// Cache" shown in Settings). Oldest are evicted beyond this. Bounds disk
-    /// growth from the Stats-button fast-load store. 0 = unbounded (legacy).
+    /// Max number of parsed EI JSON cache files kept on disk. Oldest are evicted
+    /// beyond this. Bounds disk growth from local re-parsing. Stats payloads have
+    /// their own log-based limit (`stats_cache_max_logs`). 0 = unbounded.
     #[serde(default = "default_log_cache_max_files")]
     pub log_cache_max_files: usize,
+    /// Max number of logs with a compact Stats cache kept on disk. Oldest
+    /// caches are evicted beyond this when a new log is parsed/Stats-opened.
+    /// Counts logs, not cache files. 0 = unbounded (keep every cache).
+    #[serde(default = "default_stats_cache_max_logs")]
+    pub stats_cache_max_logs: usize,
     /// Max number of cached EI HTML report files kept on disk (the
     /// "EI HTML Report Cache" in Settings). Oldest are evicted beyond
     /// this. Bounds disk growth from the View Report button's cache.
@@ -334,6 +339,11 @@ fn default_upload_sound_volume() -> u8 {
 
 /// Default log-cache retention (matches the old hard-coded cap).
 fn default_log_cache_max_files() -> usize {
+    50
+}
+
+/// Default compact Stats cache retention: one cache per log, capped by count.
+fn default_stats_cache_max_logs() -> usize {
     50
 }
 
@@ -517,6 +527,7 @@ impl Default for AppConfig {
             max_upload_retries: default_upload_retries(),
             min_log_seconds: 0.0,
             log_cache_max_files: default_log_cache_max_files(),
+            stats_cache_max_logs: default_stats_cache_max_logs(),
             html_cache_max_files: default_html_cache_max_files(),
             reduce_motion: false,
             hide_on_startup: false,
@@ -582,6 +593,7 @@ const SETTING_CONFIG_KEYS: &[&str] = &[
     "max_upload_retries",
     "min_log_seconds",
     "log_cache_max_files",
+    "stats_cache_max_logs",
     "html_cache_max_files",
     "reduce_motion",
     "hide_on_startup",

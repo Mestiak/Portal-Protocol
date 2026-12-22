@@ -145,7 +145,12 @@ pub fn ei_cache_prune_disk(app: &AppHandle) {
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("gz") {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // Stats caches are bounded separately by `stats_cache_max_logs`
+            // (count of logs), so the raw/EI file cap must not evict them.
+            if p.extension().and_then(|x| x.to_str()) == Some("gz")
+                && !is_stats_cache_name(name)
+            {
                 if let Ok(meta) = std::fs::metadata(&p) {
                     if let Ok(m) = meta.modified() {
                         files.push((m, p));
@@ -163,15 +168,19 @@ pub fn ei_cache_prune_disk(app: &AppHandle) {
     }
 }
 
-/// Total size (bytes) and file count of the EI JSON cache — the cache that
-/// actually serves the Stats modal when EI is enabled. Reported in Settings so
-/// the readout reflects the data in use rather than the bypassed raw cache.
+/// Total size (bytes) and file count of raw EI JSON in `ei_cache/`. Stats
+/// payloads are excluded because they have their own cap and readout.
 fn ei_cache_size(app: &AppHandle) -> (u64, usize) {
     let dir = ei_cache_dir(app);
     let mut total_bytes: u64 = 0;
     let mut file_count: usize = 0;
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
+            let name = entry.file_name().into_string().unwrap_or_default();
+            // Stats payloads are bounded by their own cap; report only raw EI JSON here.
+            if is_stats_cache_name(&name) {
+                continue;
+            }
             if let Ok(meta) = entry.metadata() {
                 if meta.is_file() {
                     total_bytes += meta.len();
@@ -183,19 +192,107 @@ fn ei_cache_size(app: &AppHandle) -> (u64, usize) {
     (total_bytes, file_count)
 }
 
+fn is_stats_cache_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json.gz") else { return false; };
+    let Some((_, hash)) = stem.rsplit_once("_stats_") else { return false; };
+    !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn stats_cache_files(app: &AppHandle) -> Vec<(std::time::SystemTime, std::path::PathBuf)> {
+    let dir = ei_cache_dir(app);
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !is_stats_cache_name(name) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if let Ok(m) = meta.modified() {
+                    files.push((m, p));
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Cap the number of compact Stats caches by log count. Oldest are evicted
+/// beyond `stats_cache_max_logs`; 0 = unbounded. Counts logs, not raw EI files.
+pub fn stats_cache_prune_disk(app: &AppHandle) {
+    let cap = crate::config::load_config(app).stats_cache_max_logs;
+    if cap == 0 {
+        return;
+    }
+    let mut files = stats_cache_files(app);
+    if files.len() <= cap {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+    for (_, p) in files.iter().skip(cap) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn stats_cache_size(app: &AppHandle) -> (u64, usize) {
+    let mut total_bytes: u64 = 0;
+    let mut file_count: usize = 0;
+    for (_, p) in stats_cache_files(app) {
+        if let Ok(meta) = std::fs::metadata(&p) {
+            total_bytes += meta.len();
+            file_count += 1;
+        }
+    }
+    (total_bytes, file_count)
+}
+
 #[tauri::command]
-/// Returns (size_bytes, file_count) of the EI JSON cache directory.
+/// Returns (size_bytes, file_count) of the compact Stats caches only.
+pub async fn get_stats_cache_size(app: AppHandle) -> Result<(u64, usize), String> {
+    Ok(stats_cache_size(&app))
+}
+
+#[tauri::command]
+/// Evict compact Stats caches beyond the configured log cap.
+pub async fn prune_stats_cache(app: AppHandle) -> Result<(), String> {
+    stats_cache_prune_disk(&app);
+    Ok(())
+}
+
+#[tauri::command]
+/// Delete every compact Stats cache file (the `_stats_` payloads only).
+pub async fn clear_stats_cache(app: AppHandle) -> Result<(), String> {
+    let dir = ei_cache_dir(&app);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_stats_cache_name(name) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+/// Returns (size_bytes, file_count) of raw EI JSON only; Stats payloads are excluded.
 pub async fn get_ei_cache_size(app: AppHandle) -> Result<(u64, usize), String> {
     Ok(ei_cache_size(&app))
 }
 
-/// Delete every cached EI JSON file. The HTML report cache is separate and is
-/// left alone.
+/// Delete every cached EI JSON file. Stats payloads and the HTML report cache
+/// are separate and left alone.
 #[tauri::command]
 pub async fn clear_ei_cache(app: AppHandle) -> Result<(), String> {
     let dir = ei_cache_dir(&app);
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
+            let name = entry.file_name().into_string().unwrap_or_default();
+            if is_stats_cache_name(&name) {
+                continue;
+            }
             let path = entry.path();
             if path.is_file() {
                 let _ = std::fs::remove_file(path);
@@ -666,6 +763,8 @@ pub fn store_stats_cache(app: &AppHandle, file_path: &str, data: Value) {
             }
         }
     }
+    // Bound the number of compact caches by log count (oldest evicted first).
+    stats_cache_prune_disk(app);
 }
 
 pub fn store_local_ei_report(app: &AppHandle, file_path: &str, raw: Value) {
@@ -679,9 +778,8 @@ pub fn store_local_ei_report(app: &AppHandle, file_path: &str, raw: Value) {
             }
         }
     }
-    // Keep the on-disk cache bounded: the same `log_cache_max_files` cap the
-    // permalink cache uses applies here too (the two cache key namespaces share
-    // the same `ei_cache/` dir, so a single cap bounds both).
+    // Keep raw EI JSON bounded by `log_cache_max_files`. Stats payloads are
+    // pruned separately by `stats_cache_max_logs` and never count here.
     let _ = crate::ei_runner::ei_cache_prune_disk(app);
 }
 
@@ -1925,6 +2023,15 @@ pub async fn prune_ei_html_cache(app: AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stats_cache_name_matches_payloads() {
+        assert!(is_stats_cache_name("foo_stats_9bc3890d34cd4576.json.gz"));
+        assert!(is_stats_cache_name("D__ArcLogs_x__zevtc_stats_3480a7994329e18b.json.gz"));
+        assert!(!is_stats_cache_name("foo_ei_123.json.gz"));
+        assert!(!is_stats_cache_name("foo_stats_.json.gz"));
+        assert!(!is_stats_cache_name("foo_stats_zzz.json.gz"));
+    }
 
     #[test]
     fn boss_hp_uses_main_boss_not_summoned_minions() {
