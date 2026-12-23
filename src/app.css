@@ -1857,6 +1857,11 @@ input:focus {
   z-index: 2;
 }
 
+/* Profession icon chips use a black backing; keep a white inner outline for contrast. */
+img[src*="/professions/"] {
+  box-shadow: inset 0 0 0 1px #fff;
+}
+
 .prof-abbr-fallback {
   position: relative;
   z-index: 1;
