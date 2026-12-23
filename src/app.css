@@ -1857,9 +1857,9 @@ input:focus {
   z-index: 2;
 }
 
-/* Profession icon chips use a black backing; keep a white inner outline for contrast. */
+/* Profession icon chips use a black backing; keep a light inner outline for contrast. */
 img[src*="/professions/"] {
-  box-shadow: inset 0 0 0 1px #fff;
+  box-shadow: inset 0 0 0 1px rgb(217, 216, 215);
 }
 
 .prof-abbr-fallback {
