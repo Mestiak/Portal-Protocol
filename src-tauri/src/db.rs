@@ -4,7 +4,8 @@
 // used at startup. Reader/writer call sites migrate here over time; until then
 // the legacy JSON path remains the source of truth.
 
-use rusqlite::{Connection, Result};
+use rusqlite::{Connection, OptionalExtension, Result};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use tauri::AppHandle;
 use tauri::Emitter;
@@ -246,16 +247,99 @@ pub fn get_json_path(app: &AppHandle) -> PathBuf {
     dir
 }
 
-/// One-time migration: if history.db is missing but history.json exists, import
-/// all rows into SQLite in a single transaction, then rename the JSON to .bak.
+const HISTORY_JSON_IMPORTED_META: &str = "history_json_imported_v1";
+
+/// Whether the one-time history.json import has committed. The marker is written
+/// in the same transaction as the imported rows, so a failed import stays visible
+/// and can be retried without touching rows that already exist.
+pub fn history_json_imported_conn(conn: &Connection) -> rusqlite::Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM history_meta WHERE key = ?1",
+            rusqlite::params![HISTORY_JSON_IMPORTED_META],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("1"))
+}
+
+/// Legacy JSON is only imported into an empty/new database. A non-empty
+/// history.db from an older version is authoritative and must not be merged
+/// with the JSON rollback copy (which may contain deleted rows).
+fn legacy_json_can_be_imported(existing_rows: i64) -> bool {
+    existing_rows == 0
+}
+
+/// Import history.json rows that are not already in history.db. Existing rows are
+/// never replaced, so a retry after a crash cannot overwrite newer uploads.
+/// Returns the number of rows inserted.
+///
+/// Internal helper: the one-time wrapper checks that history.db is empty before
+/// calling this. A non-empty database is authoritative and must not be merged
+/// with the JSON rollback copy.
+fn migrate_history_json_records(
+    conn: &mut Connection,
+    records: &[crate::uploader::UploadRecord],
+) -> Result<usize, String> {
+    if history_json_imported_conn(conn).map_err(|e| e.to_string())? {
+        return Ok(0);
+    }
+
+    let mut existing: HashSet<String> = {
+        let mut stmt = conn
+            .prepare("SELECT file_path FROM history")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut inserted = 0usize;
+    for record in records {
+        if existing.insert(record.file_path.clone()) {
+            insert_record_pub(&tx, record).map_err(|e| e.to_string())?;
+            inserted += 1;
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO history_meta (key, value) VALUES (?1, ?2)",
+        rusqlite::params![HISTORY_JSON_IMPORTED_META, "1"],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(inserted)
+}
+
+/// One-time migration: if history.json exists and the JSON import has not
+/// committed, import every row that is not already in history.db in a single
+/// transaction, then rename the JSON to .bak only after the commit succeeds.
 /// Emits "history-migration" events so the UI can show progress. Returns the
-/// number of rows migrated (0 if nothing to do).
+/// number of rows inserted (0 when the JSON was already imported, the database
+/// already has rows, or the JSON has no rows).
 pub fn migrate_from_json_if_needed(app: &AppHandle) -> Result<usize, String> {
-    let db_path = get_db_path(app);
     let json_path = get_json_path(app);
 
-    // Already migrated, or fresh install with no JSON: nothing to do.
-    if db_path.exists() || !json_path.exists() {
+    // Nothing to import on a fresh install, a successful migration, or an
+    // existing database that already has history.
+    if !json_path.exists() {
+        return Ok(0);
+    }
+
+    let mut conn = open_db(app)?;
+    if history_json_imported_conn(&conn).map_err(|e| e.to_string())? {
+        return Ok(0);
+    }
+
+    // history.db already has rows from an older version. It is authoritative;
+    // the legacy JSON is a rollback copy and may contain rows that were
+    // deliberately deleted, so do not merge them in.
+    let existing_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if !legacy_json_can_be_imported(existing_rows) {
         return Ok(0);
     }
 
@@ -269,34 +353,43 @@ pub fn migrate_from_json_if_needed(app: &AppHandle) -> Result<usize, String> {
         serde_json::json!({
             "stage": "start",
             "total": total,
-            "message": format!("Migrating {} logs into the new database…", total)
+            "message": format!("Migrating {total} logs into the new database…")
         }),
     );
 
-    let conn = open_db(app)?;
-    let mut conn = conn;
-
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    for rec in &records {
-        crate::db::insert_record_pub(&tx, rec).map_err(|e| e.to_string())?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
+    let inserted = migrate_history_json_records(&mut conn, &records)?;
 
     // Rename JSON to .bak only after a successful commit (rollback safety).
+    // If a backup already exists, leave history.json in place: the database is
+    // authoritative and the marker is set, so a later launch will not re-import.
     let bak_path = json_path.with_extension("json.bak");
-    let _ = std::fs::rename(&json_path, &bak_path);
+    if json_path.exists() {
+        match std::fs::rename(&json_path, &bak_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                eprintln!(
+                    "[history] Could not replace {} (exists: {e}); history.json remains as a rollback copy.",
+                    bak_path.display()
+                );
+            }
+            Err(e) => eprintln!(
+                "[history] Could not rename history.json to .bak: {e}; history.db is authoritative."
+            ),
+        }
+    }
 
     let _ = app.clone().emit(
         "history-migration",
         serde_json::json!({
             "stage": "done",
             "total": total,
-            "message": format!("Migration complete — {} logs imported.", total)
+            "inserted": inserted,
+            "message": format!("Migration complete — {inserted} new logs imported.")
         }),
     );
 
-    crate::db::set_last_migration_count(total);
-    Ok(total)
+    crate::db::set_last_migration_count(inserted);
+    Ok(inserted)
 }
 
 /// Insert one UploadRecord into the history table.
@@ -368,13 +461,101 @@ pub fn insert_record_pub(conn: &Connection, r: &crate::uploader::UploadRecord) -
             r.local_fallback as i64,
             r.dragonvoid_add_evidence.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
             r.cerus_empowered_stacks.map(|n| n as i64),
-                        crate::history_filter::boss_key_for(r.boss_name.as_deref()),
-                        crate::history_filter::encounter_type_for(r),
-                        r.is_favorite.map(|b| b as i64),
-                        r.cm_source,
-                        r.lcm_source,
-                        r.qp_source,
-                    ],
+            crate::history_filter::boss_key_for(r.boss_name.as_deref()),
+            crate::history_filter::encounter_type_for(r),
+            r.is_favorite.map(|b| b as i64),
+            r.cm_source,
+            r.lcm_source,
+            r.qp_source,
+        ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod history_migration_tests {
+    use super::*;
+    use crate::history_filter::{row_to_upload_record, HISTORY_COLUMNS};
+
+    fn record(path: &str, status: &str) -> crate::uploader::UploadRecord {
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+        crate::uploader::UploadRecord {
+            file_path: path.to_string(),
+            file_name,
+            status: status.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn loaded(conn: &Connection) -> Vec<crate::uploader::UploadRecord> {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {HISTORY_COLUMNS} FROM history ORDER BY timestamp DESC, file_path DESC"
+            ))
+            .unwrap();
+        stmt.query_map([], row_to_upload_record)
+            .unwrap()
+            .filter_map(|row| row.ok())
+            .collect()
+    }
+
+    #[test]
+    fn history_json_import_fills_empty_database_and_sets_marker() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let inserted = migrate_history_json_records(
+            &mut conn,
+            &[
+                record("D:/Logs/A.zevtc", "Completed"),
+                record("D:/Logs/B.zevtc", "Failed"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(inserted, 2);
+        assert!(history_json_imported_conn(&conn).unwrap());
+        assert_eq!(loaded(&conn).len(), 2);
+    }
+
+    #[test]
+    fn history_json_import_is_idempotent_and_preserves_newer_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let newer = record("D:/Logs/A.zevtc", "Newer");
+        insert_record_pub(&conn, &newer).unwrap();
+
+        let old = record("D:/Logs/A.zevtc", "Old");
+        let added = record("D:/Logs/C.zevtc", "Completed");
+
+        let inserted = migrate_history_json_records(&mut conn, &[old.clone(), added.clone()]).unwrap();
+        assert_eq!(inserted, 1, "only the missing row should be inserted");
+
+        let rows = loaded(&conn);
+        let a = rows
+            .iter()
+            .find(|row| row.file_path == "D:/Logs/A.zevtc")
+            .unwrap();
+        assert_eq!(a.status, "Newer", "an existing row must not be replaced");
+        assert!(rows
+            .iter()
+            .any(|row| row.file_path == "D:/Logs/C.zevtc"));
+
+        let second = migrate_history_json_records(&mut conn, &[old.clone(), added.clone()]).unwrap();
+        assert_eq!(second, 0, "a retry should not insert duplicates");
+        assert_eq!(loaded(&conn).len(), 2);
+        let rows = loaded(&conn);
+        let a = rows
+            .iter()
+            .find(|row| row.file_path == "D:/Logs/A.zevtc")
+            .unwrap();
+        assert_eq!(a.status, "Newer");
+    }
+
+    #[test]
+    fn legacy_json_is_not_merged_into_non_empty_history_db() {
+        assert!(legacy_json_can_be_imported(0));
+        assert!(!legacy_json_can_be_imported(1));
+    }
 }

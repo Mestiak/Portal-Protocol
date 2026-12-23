@@ -973,31 +973,63 @@ pub fn get_history_path(app: &AppHandle) -> PathBuf {
     config_dir
 }
 
-/// Load the full upload history from disk. Returns an empty Vec if missing or corrupt.
-/// Reads from SQLite (history.db) when it exists, otherwise falls back to the
-/// legacy history.json so pre-migration installs keep working.
+/// Read the legacy history.json array. Returns an empty vec when the file is
+/// missing or malformed so callers can fall back to whatever is in SQLite.
+fn read_history_json(app: &AppHandle) -> Vec<crate::uploader::UploadRecord> {
+    let path = get_history_path(app);
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+/// Read every History row from an open connection, newest first. Returns None if
+/// the query itself fails so callers can fall back to the JSON copy.
+fn read_history_db(
+    conn: &rusqlite::Connection,
+) -> Option<Vec<crate::uploader::UploadRecord>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {HISTORY_COLUMNS} FROM history ORDER BY timestamp DESC, file_path DESC"
+        ))
+        .ok()?;
+    let rows = stmt
+        .query_map([], row_to_upload_record)
+        .ok()?
+        .filter_map(|row| row.ok())
+        .collect();
+    Some(rows)
+}
+
+/// Load the full upload history from disk. Prefers SQLite after the one-time
+/// JSON import commits; before that, uses the JSON when the database is empty
+/// or missing. A non-empty database from an older version is authoritative and
+/// is not merged with the JSON rollback copy. Returns an empty vec only when
+/// both sources are unavailable.
 pub fn load_history(app: &AppHandle) -> Vec<crate::uploader::UploadRecord> {
-    // Prefer the SQLite store once migration has happened.
     if crate::db::db_exists(app) {
         if let Ok(conn) = crate::db::open_db(app) {
-            if let Ok(mut stmt) = conn.prepare(&format!(
-                "SELECT {HISTORY_COLUMNS} FROM history ORDER BY timestamp DESC, file_path DESC"
-            )) {
-                if let Ok(rows) = stmt.query_map([], row_to_upload_record) {
-                    return rows.filter_map(|row| row.ok()).collect();
+            let imported = crate::db::history_json_imported_conn(&conn).unwrap_or(false);
+            let db_rows = read_history_db(&conn);
+
+            if imported {
+                if let Some(rows) = db_rows {
+                    return rows;
                 }
+            } else {
+                let json_rows = read_history_json(app);
+                return match db_rows {
+                    Some(rows) if rows.is_empty() => json_rows,
+                    // A non-empty database is authoritative. The legacy JSON is
+                    // a rollback copy and may contain rows that were deleted,
+                    // so do not merge them back in.
+                    Some(rows) => rows,
+                    None => json_rows,
+                };
             }
         }
     }
-    let path = get_history_path(app);
-    if path.exists() {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(history) = serde_json::from_str::<Vec<crate::uploader::UploadRecord>>(&content) {
-                return history;
-            }
-        }
-    }
-    Vec::new()
+    read_history_json(app)
 }
 
 /// Persist the upload history slice to history.json atomically.
