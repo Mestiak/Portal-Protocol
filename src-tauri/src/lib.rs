@@ -119,49 +119,53 @@ struct AppState {
     manual_tx: Sender<PathBuf>,
 }
 
+#[cfg(target_os = "windows")]
 fn set_autostart(enable: bool) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let exe_path = std::env::current_exe()
-            .map_err(|e| format!("Failed to get current exe path: {}", e))?;
-        let exe_str = exe_path
-            .to_str()
-            .ok_or_else(|| "Invalid exe path".to_string())?;
+    use std::os::windows::process::CommandExt;
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Failed to get current exe path: {}", e))?;
+    let exe_str = exe_path
+        .to_str()
+        .ok_or_else(|| "Invalid exe path".to_string())?;
 
-        if enable {
-            let output = std::process::Command::new("reg")
-                .creation_flags(0x08000000) // CREATE_NO_WINDOW (0x08000000) prevents flashing CMD window
-                .args([
-                    "add",
-                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                    "/v",
-                    "GW2LogUploader",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &format!("\"{}\"", exe_str),
-                    "/f",
-                ])
-                .output()
-                .map_err(|e| format!("Failed to run reg: {}", e))?;
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("reg add failed: {}", err));
-            }
-        } else {
-            let _ = std::process::Command::new("reg")
-                .creation_flags(0x08000000) // CREATE_NO_WINDOW
-                .args([
-                    "delete",
-                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                    "/v",
-                    "GW2LogUploader",
-                    "/f",
-                ])
-                .output();
+    if enable {
+        let output = std::process::Command::new("reg")
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW (0x08000000) prevents flashing CMD window
+            .args([
+                "add",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "/v",
+                "GW2LogUploader",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{}\"", exe_str),
+                "/f",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to run reg: {}", e))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("reg add failed: {}", err));
         }
+    } else {
+        let _ = std::process::Command::new("reg")
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .args([
+                "delete",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "/v",
+                "GW2LogUploader",
+                "/f",
+            ])
+            .output();
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_autostart(_enable: bool) -> Result<(), String> {
+    // Autostart is Windows-only; the Settings checkbox is labeled "Windows Boot".
     Ok(())
 }
 
