@@ -116,6 +116,58 @@ pub fn backfill_history_keys(conn: &Connection) -> rusqlite::Result<usize> {
     Ok(changed)
 }
 
+/// Re-evaluate the derived boss key and encounter type for rows whose stored
+/// values no longer match the current classification rules. It scans every row
+/// so genuine Ura rows stored as another type are fixed too, not just rows keyed
+/// as Ura that are actually another boss. Rows that already match are left
+/// untouched, so the migration is idempotent.
+pub fn reclassify_history_derived(conn: &Connection) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT file_path, boss_name, is_convergence, num_players, boss_key, encounter_type
+         FROM history",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+        ))
+    })?;
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut update = conn.prepare(
+        "UPDATE history SET boss_key = ?1, encounter_type = ?2 WHERE file_path = ?3",
+    )?;
+    let mut changed = 0usize;
+    for (path, boss, convergence, num_players, key, kind) in rows {
+        let record = UploadRecord {
+            file_path: path.clone(),
+            boss_name: boss.clone(),
+            is_convergence: convergence.map(|v| v != 0),
+            num_players: num_players.map(|v| v as u32),
+            ..Default::default()
+        };
+        let expected_key = boss_key_for(boss.as_deref());
+        let expected_kind = encounter_type_for(&record);
+        let needs_fix = match (&key, &kind) {
+            (Some(stored_key), Some(stored_kind)) => {
+                stored_key != &expected_key || stored_kind != &expected_kind
+            }
+            _ => true,
+        };
+        if !needs_fix {
+            continue;
+        }
+        update.execute(rusqlite::params![expected_key, expected_kind, path])?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 /// Filters applied server-side to the history table.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HistoryFilters {
@@ -351,7 +403,10 @@ fn clean(s: &str) -> String {
     if name.contains("decima") {
         return "decima".to_string();
     }
-    if name.contains("ura") {
+    if name == "ura"
+        || name == "urathesteamshrieker"
+        || name.starts_with("urathesteamshrieker")
+    {
         return "ura".to_string();
     }
     if name == "oldlion" || name == "oldlionscourt" {
@@ -449,9 +504,18 @@ const RAID_BOSSES: &[&str] = &[
 
 const FRACTAL_BOSSES: &[&str] = &[
     "mama", "siaxthecorrupted", "ensolyssoftheendlesstorment", "ensolyssofendlesstorment",
-    "skorvaldtheshattered", "artsariiv", "arkk", "aikeeperofthepeak", "ai", "kanaxaiscytheofsouls",
-    "kanaxai", "eparchthelonelyking", "eparch", "captainmaitrin", "maitrin", "horrik", "aetherbladelet",
-    "frizz", "jellyfishbeast", "jellyfish", "archdiviner", "thevoice", "deepstonevoice",
+    "skorvaldtheshattered", "artsariiv", "arkk", "aikeeperofthepeak",
+    "ai", "kanaxaiscytheofsouls", "kanaxai", "eparchthelonelyking",
+    "eparch", "captainmaitrin", "maitrin", "horrik",
+    "aetherbladelet", "frizz", "jellyfishbeast", "jellyfish",
+    "archdiviner", "thevoice", "deepstonevoice", "moltenberserker",
+    "moltenfirestorm", "moltenboss", "moltenfirestormberserker", "chaosanomaly",
+    "captaincrowe", "crowe", "shamanlornarr", "elementalsource",
+    "jademaw", "bloomhunger", "mossman", "thaumanovaanomaly",
+    "thaumanovaboss", "highpriestessamala", "amala", "ravingasura",
+    "giganicus", "imbuedshaman", "siegemasterdulfy", "dulfy",
+    "rampagingiceelemental", "dredgepowersuit", "rabidiceelemental", "whisperingshadow",
+    "solitarythrone",
 ];
 
 #[cfg(test)]
@@ -1120,6 +1184,15 @@ mod tests {
                         .unwrap();
                     assert_eq!(key.as_deref(), Some("ura"));
                     assert_eq!(kind.as_deref(), Some("raid"));
+
+                    let marker: String = conn
+                        .query_row(
+                            "SELECT value FROM history_meta WHERE key = 'history_derived_v1'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(marker, "1");
                 }
 
         #[test]
@@ -1143,5 +1216,217 @@ mod tests {
                 .unwrap();
             assert_eq!(key, "templeoffebe");
             assert_eq!(kind, "strike");
+        }
+
+        #[test]
+        fn fractal_list_matches_uploader_allowlist() {
+            let server: std::collections::HashSet<&str> = FRACTAL_BOSSES.iter().copied().collect();
+            let uploader: std::collections::HashSet<&str> =
+                crate::uploader::FRACTAL_BOSS_NAMES.iter().copied().collect();
+            assert_eq!(server, uploader);
+        }
+
+        #[test]
+        fn previously_missing_fractals_classify_as_fractal() {
+            for boss in [
+                "moltenberserker",
+                "moltenfirestorm",
+                "moltenboss",
+                "moltenfirestormberserker",
+                "chaosanomaly",
+                "captaincrowe",
+                "crowe",
+                "shamanlornarr",
+                "elementalsource",
+                "jademaw",
+                "bloomhunger",
+                "mossman",
+                "thaumanovaanomaly",
+                "thaumanovaboss",
+                "highpriestessamala",
+                "amala",
+                "ravingasura",
+                "giganicus",
+                "imbuedshaman",
+                "siegemasterdulfy",
+                "dulfy",
+                "rampagingiceelemental",
+                "dredgepowersuit",
+                "rabidiceelemental",
+                "whisperingshadow",
+                "solitarythrone",
+            ] {
+                let r = log(
+                    "C:/logs/fractal_check.zevtc",
+                    "2026-01-05 00:00:00",
+                    Some(boss),
+                    Some(true),
+                    Some(false),
+                );
+                assert_eq!(encounter_type(&r), "fractal", "{boss}");
+            }
+        }
+
+        #[test]
+        fn reclassify_history_derived_fixes_ura_and_fractal_misclassifications() {
+            let conn = test_db();
+            let molten = log(
+                "C:/logs/molten_boss.zevtc",
+                "2026-01-01 00:00:00",
+                Some("Molten Boss"),
+                Some(true),
+                Some(false),
+            );
+            let raving = log(
+                "C:/logs/raving_asura.zevtc",
+                "2026-01-03 00:00:00",
+                Some("Raving Asura"),
+                Some(true),
+                Some(false),
+            );
+            let ura = log(
+                "C:/logs/ura.zevtc",
+                "2026-01-04 00:00:00",
+                Some("Ura the Steamshrieker"),
+                Some(true),
+                Some(false),
+            );
+            let strike = log(
+                "C:/logs/boneskinner.zevtc",
+                "2026-01-02 00:00:00",
+                Some("Boneskinner"),
+                Some(true),
+                Some(false),
+            );
+            for record in [&molten, &raving, &ura, &strike] {
+                crate::db::insert_record_pub(&conn, record).unwrap();
+            }
+
+            // Simulate rows written before the fixes: Molten Boss stored as a
+            // Strike, and Raving Asura collapsed into the Ura key.
+            conn.execute(
+                "UPDATE history SET encounter_type = 'strike' WHERE file_path = ?1",
+                [&molten.file_path],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE history SET boss_key = 'ura', encounter_type = 'raid' WHERE file_path = ?1",
+                [&raving.file_path],
+            )
+            .unwrap();
+
+            let changed = crate::history_filter::reclassify_history_derived(&conn).unwrap();
+            assert_eq!(changed, 2);
+
+            let kind: String = conn
+                .query_row(
+                    "SELECT encounter_type FROM history WHERE file_path = ?1",
+                    [&molten.file_path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(kind, "fractal");
+
+            let (key, kind): (String, String) = conn
+                .query_row(
+                    "SELECT boss_key, encounter_type FROM history WHERE file_path = ?1",
+                    [&raving.file_path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(key, "ravingasura");
+            assert_eq!(kind, "fractal");
+
+            let (key, kind): (String, String) = conn
+                .query_row(
+                    "SELECT boss_key, encounter_type FROM history WHERE file_path = ?1",
+                    [&ura.file_path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(key, "ura");
+            assert_eq!(kind, "raid");
+
+            let strike_kind: String = conn
+                .query_row(
+                    "SELECT encounter_type FROM history WHERE file_path = ?1",
+                    [&strike.file_path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(strike_kind, "strike");
+        }
+
+        #[test]
+        fn init_schema_upgraded_db_applies_reclassification_once() {
+            let conn = test_db();
+
+            // Simulate a database from a build that had the v1 marker but not v2.
+            conn.execute(
+                "DELETE FROM history_meta WHERE key = 'history_derived_v2'",
+                [],
+            )
+            .unwrap();
+
+            let ura = log(
+                "C:/logs/upgrade_ura.zevtc",
+                "2026-02-01 00:00:00",
+                Some("Ura"),
+                Some(true),
+                Some(false),
+            );
+            crate::db::insert_record_pub(&conn, &ura).unwrap();
+            conn.execute(
+                "UPDATE history SET encounter_type = 'strike' WHERE file_path = ?1",
+                [&ura.file_path],
+            )
+            .unwrap();
+
+            crate::db::init_schema(&conn).unwrap();
+
+            let kind: String = conn
+                .query_row(
+                    "SELECT encounter_type FROM history WHERE file_path = ?1",
+                    [&ura.file_path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(kind, "raid");
+
+            let marker: String = conn
+                .query_row(
+                    "SELECT value FROM history_meta WHERE key = 'history_derived_v2'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(marker, "1");
+
+            // The v2 marker is one-time: a row misclassified after the migration
+            // is left alone until a future migration uses a new marker.
+            let boneskinner = log(
+                "C:/logs/upgrade_strike.zevtc",
+                "2026-02-02 00:00:00",
+                Some("Boneskinner"),
+                Some(true),
+                Some(false),
+            );
+            crate::db::insert_record_pub(&conn, &boneskinner).unwrap();
+            conn.execute(
+                "UPDATE history SET encounter_type = 'fractal' WHERE file_path = ?1",
+                [&boneskinner.file_path],
+            )
+            .unwrap();
+
+            crate::db::init_schema(&conn).unwrap();
+
+            let stale: String = conn
+                .query_row(
+                    "SELECT encounter_type FROM history WHERE file_path = ?1",
+                    [&boneskinner.file_path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stale, "fractal");
         }
     }
