@@ -228,6 +228,29 @@ pub fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
                     )?;
                 }
 
+                // Reclassify rows whose derived boss key/type no longer match the
+                // current rules (incomplete Fractal list, broad Ura match).
+                // The v2 marker makes this a one-time migration.
+                let needs_history_reclass = conn
+                    .query_row(
+                        "SELECT value FROM history_meta WHERE key = 'history_derived_v2'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok()
+                    .as_deref() != Some("1");
+                if needs_history_reclass {
+                    crate::history_filter::reclassify_history_derived(conn)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO history_meta (key, value) VALUES ('history_derived_v1', ?1)",
+                        rusqlite::params!["1"],
+                    )?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO history_meta (key, value) VALUES ('history_derived_v2', ?1)",
+                        rusqlite::params!["1"],
+                    )?;
+                }
+
                 Ok(())
             }
 

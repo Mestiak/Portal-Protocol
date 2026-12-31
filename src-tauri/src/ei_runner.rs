@@ -955,13 +955,20 @@ pub fn enrich_record_from_ei(record: &mut crate::uploader::UploadRecord, ei: &Va
     // top-level flags, then leave None so the local EVTC parser can fill it in.
     let (phase_cm, phase_lcm) = ei_phase_cm_flags(ei);
     if let Some(cm) = phase_cm {
-        // EI says CM: trust it. EI says not-CM: only fill when we have nothing.
+        // EI's per-phase flags are authoritative. A true must override a stale
+        // local false; a false is only used when the local value is unknown so
+        // a local true (e.g. Vloxx CM) is not clobbered by a stale EI false.
         if cm || record.is_cm.is_none() {
             record.is_cm = Some(cm);
+            record.cm_source = Some("ei".into());
+            record.cm_verified = Some(true);
         }
     } else if let Some(cm) = ei.get("isCM").and_then(|v| v.as_bool()) {
-        if record.is_cm.is_none() {
+        // Same for the top-level flag (EI often omits per-phase isCM).
+        if cm || record.is_cm.is_none() {
             record.is_cm = Some(cm);
+            record.cm_source = Some("ei".into());
+            record.cm_verified = Some(true);
         }
     } else if record.is_cm.is_none() {
         // Last EI-side signal: a target whose species id is a known CM variant
@@ -1071,7 +1078,6 @@ pub fn enrich_record_from_ei(record: &mut crate::uploader::UploadRecord, ei: &Va
     // Kill/wipe verdict from EI's own success flag.
     if let Some(ok) = ei.get("success").and_then(|v| v.as_bool()) {
         record.success = Some(ok);
-        record.cm_verified = Some(true);
     }
     // HP left: EI reports `healthPercentBurned` PER target, and `targets[]`
     // includes EVERY entity (boss + adds + trash + pets). The OLD code took the
@@ -2153,6 +2159,45 @@ mod tests {
         enrich_record_from_ei(&mut record, &ei);
         assert_eq!(record.is_cm, Some(true));
         assert_eq!(record.is_lcm, None);
+    }
+
+    #[test]
+    fn enrich_top_level_cm_overrides_local_false() {
+        // EI exposes the mode only at the top level; the Encounter phase has no
+        // isCM key. A stale local false must not block the authoritative EI value.
+        let ei = json!({
+            "bossName": "MAMA",
+            "isCM": true,
+            "phases": [
+                {"name": "Full Fight", "phaseType": "Encounter"},
+                {"name": "Phase 1", "phaseType": "SubPhase"}
+            ]
+        });
+        let mut record = crate::uploader::UploadRecord::default();
+        record.boss_name = Some("MAMA".to_string());
+        record.is_cm = Some(false);
+        enrich_record_from_ei(&mut record, &ei);
+        assert_eq!(record.is_cm, Some(true));
+        assert_eq!(record.cm_source.as_deref(), Some("ei"));
+        assert_eq!(record.cm_verified, Some(true));
+    }
+
+    #[test]
+    fn enrich_ei_false_does_not_clobber_local_true() {
+        // EI false can be stale for newer bosses (e.g. Vloxx CM); a local true
+        // must survive when EI only reports false.
+        let ei = json!({
+            "bossName": "Vloxx",
+            "isCM": false,
+            "phases": [
+                {"name": "Full Fight", "phaseType": "Encounter"}
+            ]
+        });
+        let mut record = crate::uploader::UploadRecord::default();
+        record.boss_name = Some("Vloxx".to_string());
+        record.is_cm = Some(true);
+        enrich_record_from_ei(&mut record, &ei);
+        assert_eq!(record.is_cm, Some(true));
     }
 
     #[test]

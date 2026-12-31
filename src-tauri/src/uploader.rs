@@ -2089,9 +2089,239 @@ pub fn get_mode_backfill_status(app: AppHandle) -> ModeBackfillResult {
 
 /// Re-derive is_cm/is_lcm for all history records where the flag is missing but the log can be re-parsed.
 #[allow(dead_code)]
+fn cached_cm_repair_applies(rec: &UploadRecord, ei: &Value) -> bool {
+    rec.is_cm == Some(false)
+        && !rec.file_path.is_empty()
+        && boss_cm_eligible(&mode_boss_name(rec))
+        && mode_ei_fields(ei, &mode_boss_name(rec)).0 == Some(true)
+}
+
+async fn repair_cm_from_cached_ei(app: &AppHandle) -> usize {
+    // Repair false CM flags for CM-eligible logs whose cached Elite Insights
+    // report says CM. This is local-only (no dps.report/EI run) and fixes
+    // records written before the enrichment fix or by an older build.
+    let history = crate::config::load_history(app);
+    let mut updates: std::collections::HashMap<String, UploadRecord> =
+        std::collections::HashMap::new();
+    let mut fixed = 0;
+
+    for mut rec in history {
+        if rec.is_cm != Some(false)
+            || !boss_cm_eligible(&mode_boss_name(&rec))
+            || rec.file_path.is_empty()
+        {
+            continue;
+        }
+        let Some(ei) =
+            crate::ei_runner::cached_local_ei_report(app, &rec.file_path)
+        else {
+            continue;
+        };
+        if cached_cm_repair_applies(&rec, &ei) {
+            rec.is_cm = Some(true);
+            rec.cm_source = Some("ei".into());
+            rec.cm_verified = Some(true);
+            updates.insert(rec.file_path.clone(), rec.clone());
+            fixed += 1;
+        }
+    }
+
+    if !updates.is_empty() {
+        if let Err(e) = crate::config::merge_history_updates(app, &updates) {
+            eprintln!("[cm-cached-repair] failed to save updates: {e}");
+        }
+    }
+    fixed
+}
+
+/// A false Fractal CM flag needs a trusted mode source before the startup repair
+/// skips it. `ei`/`dps.report` are the sources written by this repair; rows
+/// without one are re-checked and stamped.
+fn fractal_cm_repair_pending(rec: &UploadRecord) -> bool {
+    rec.is_cm == Some(false)
+        && rec.url.is_some()
+        && is_fractal_boss(&mode_boss_name(rec))
+        && !matches!(rec.cm_source.as_deref(), Some("ei") | Some("dps.report"))
+}
+
+/// The CM value stored in an EI report (top-level fight mode). Returns `None`
+/// when the report does not cover this mode, so the caller can fall back.
+fn fractal_cm_mode(rec: &UploadRecord, ei: &Value) -> Option<bool> {
+    mode_ei_fields(ei, &mode_boss_name(rec)).0
+}
+
+/// Apply a verified CM value, stamping the source and verified flag even when
+/// the value is false. A false value is a valid Normal result, not an error.
+fn apply_fractal_cm_mode(rec: &mut UploadRecord, cm: bool, source: &str) -> bool {
+    if cm {
+        rec.is_cm = Some(true);
+        rec.cm_source = Some(source.into());
+        rec.cm_verified = Some(true);
+        true
+    } else {
+        rec.cm_source = Some(source.into());
+        rec.cm_verified = Some(true);
+        false
+    }
+}
+
+async fn fetch_dps_report_json(client: &reqwest::Client, url: &str) -> Option<Value> {
+    let api_url = format!("https://dps.report/getJson?permalink={}", dps_permalink(url));
+    let resp = client.get(&api_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// Repair false Fractal CM flags that have no trusted mode source.
+///
+/// Cached or freshly run local EI is authoritative and offline. dps.report is
+/// used only when the local log is missing or EI has no mode for the boss, so
+/// the sweep does not make broad network calls. Processing is capped per launch;
+/// stamped records are skipped next time, so any remainder resumes automatically.
+async fn repair_fractal_cm_from_local_or_dps(app: &AppHandle) -> usize {
+    const MAX_PER_RUN: usize = 50;
+
+    let history = crate::config::load_history(app);
+    let total = history
+        .iter()
+        .filter(|rec| fractal_cm_repair_pending(rec))
+        .count();
+    if total == 0 {
+        return 0;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
+    let mut updates: std::collections::HashMap<String, UploadRecord> =
+        std::collections::HashMap::new();
+    let mut cm_fixed = 0;
+    let mut normal_verified = 0;
+    let mut processed = 0;
+
+    for mut rec in history {
+        if !fractal_cm_repair_pending(&rec) {
+            continue;
+        }
+        if processed >= MAX_PER_RUN {
+            break;
+        }
+        processed += 1;
+
+        let mut mode: Option<bool> = None;
+        let mut source: Option<&str> = None;
+
+        let cached = if rec.file_path.is_empty() {
+            None
+        } else {
+            crate::ei_runner::cached_local_ei_report(app, &rec.file_path)
+        };
+        if let Some(ei) = cached {
+            mode = fractal_cm_mode(&rec, &ei);
+            source = Some("ei");
+        } else if !rec.file_path.is_empty()
+            && std::path::Path::new(&rec.file_path).exists()
+        {
+            let path = rec.file_path.clone();
+                        let path_for_ei = path.clone();
+                                    let app_handle = app.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::ei_runner::run_ei(&app_handle, std::path::Path::new(&path_for_ei))
+                                    })
+                        .await
+                        {
+                            Ok(Ok(ei)) => {
+                                crate::ei_runner::store_local_ei_report(app, &path, ei.clone());
+                                mode = fractal_cm_mode(&rec, &ei);
+                                source = Some("ei");
+                            }
+                            Ok(Err(e)) => eprintln!(
+                                "[cm-fractal-repair] local EI failed for {}: {e}",
+                                rec.file_path
+                            ),
+                            Err(e) => eprintln!(
+                                "[cm-fractal-repair] local EI task failed for {}: {e}",
+                                rec.file_path
+                            ),
+                        }
+                    }
+
+        if mode.is_none() {
+            if let Some(url) = rec.url.as_ref() {
+                if let Some(json) = fetch_dps_report_json(&client, url).await {
+                    mode = fractal_cm_mode(&rec, &json);
+                    source = Some("dps.report");
+                }
+            }
+        }
+
+        let Some(cm) = mode else {
+            eprintln!(
+                "[cm-fractal-repair] left unverified: {} ({})",
+                rec.boss_name.clone().unwrap_or_default(),
+                rec.file_path
+            );
+            continue;
+        };
+
+        if apply_fractal_cm_mode(&mut rec, cm, source.unwrap_or("dps.report")) {
+            cm_fixed += 1;
+        } else {
+            normal_verified += 1;
+        }
+        updates.insert(rec.file_path.clone(), rec.clone());
+        if let Err(e) = crate::config::merge_history_updates(app, &updates) {
+            eprintln!("[cm-fractal-repair] failed to save updates: {e}");
+        }
+        updates.clear();
+
+        let _ = app.emit(
+            "repair_progress",
+            RepairProgress {
+                processed,
+                total,
+                fixed: cm_fixed + normal_verified,
+                current_boss: rec.boss_name.clone().unwrap_or_default(),
+                done: false,
+            },
+        );
+    }
+
+    if processed >= total {
+        let _ = app.emit(
+            "repair_progress",
+            RepairProgress {
+                processed,
+                total,
+                fixed: cm_fixed + normal_verified,
+                current_boss: String::new(),
+                done: true,
+            },
+        );
+    }
+    if processed > 0 {
+        eprintln!(
+            "[cm-fractal-repair] checked {processed}/{total}; CM fixed {cm_fixed}, Normal verified {normal_verified}"
+        );
+    }
+    cm_fixed
+}
+
 pub async fn repair_history_cm_flags(app: AppHandle) {
-    // Legacy entry point. The startup path now uses the safe local-only
-    // backfill; this old network sweep is no longer called.
+    // Repair false CM flags from the local EI cache first, then re-check false
+    // Fractals with cached/local EI (dps.report only when the local log is
+    // unavailable), and finally run the safe local-only default backfill.
+    let cached_fixed = repair_cm_from_cached_ei(&app).await;
+    if cached_fixed > 0 {
+        eprintln!("[cm-cached-repair] fixed {cached_fixed} record(s) from cached EI");
+    }
+    let fractal_fixed = repair_fractal_cm_from_local_or_dps(&app).await;
+    if fractal_fixed > 0 {
+        eprintln!("[cm-fractal-repair] fixed {fractal_fixed} Fractal CM record(s)");
+    }
     let args = ModeBackfillArgs {
         allow_ei: false,
         limit: None,
@@ -5752,7 +5982,7 @@ const RAID_CM_INFO: &[(&str, RaidCmInfo)] = &[
 
 // All Fractals of the Mists encounters have Challenge Mode (scale 100). This mirrors the
 // frontend FRACTAL_BOSSES set so CM is never gated off for fractals on the Rust side.
-const FRACTAL_BOSS_NAMES: &[&str] = &[
+pub(crate) const FRACTAL_BOSS_NAMES: &[&str] = &[
     "mama",
     "siaxthecorrupted",
     "ensolyssoftheendlesstorment",
@@ -8270,5 +8500,96 @@ use rusqlite::Connection;
 
             drop(keeper);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+#[cfg(test)]
+mod cached_cm_repair_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cached_cm_repair_applies_false_cm_eligible_from_ei_true() {
+        let mut rec = UploadRecord::default();
+        rec.boss_name = Some("MAMA".into());
+        rec.file_path = "C:/logs/mama.zevtc".into();
+        rec.is_cm = Some(false);
+        let ei = json!({
+            "isCM": true,
+            "phases": [{"name": "Full Fight", "phaseType": "Encounter"}]
+        });
+        assert!(cached_cm_repair_applies(&rec, &ei));
+    }
+
+    #[test]
+        fn cached_cm_repair_ignores_true_and_non_cm_eligible() {
+            let mut rec = UploadRecord::default();
+            rec.boss_name = Some("MAMA".into());
+            rec.file_path = "C:/logs/mama.zevtc".into();
+            rec.is_cm = Some(true);
+            let ei = json!({"isCM": true});
+            assert!(!cached_cm_repair_applies(&rec, &ei));
+
+            rec.is_cm = Some(false);
+            rec.boss_name = Some("Boneskinner".into());
+            assert!(!cached_cm_repair_applies(&rec, &ei));
+        }
+
+        #[test]
+        fn fractal_cm_repair_pending_requires_unverified_fractal_false() {
+            let mut rec = UploadRecord::default();
+            rec.boss_name = Some("MAMA".into());
+            rec.file_path = "C:/logs/mama.zevtc".into();
+            rec.url = Some("https://dps.report/CGlh-20261226-001720_mama".into());
+            rec.is_cm = Some(false);
+            assert!(fractal_cm_repair_pending(&rec));
+
+            rec.cm_source = Some("ei".into());
+            assert!(!fractal_cm_repair_pending(&rec));
+
+            rec.cm_source = Some("dps.report".into());
+            assert!(!fractal_cm_repair_pending(&rec));
+
+            rec.cm_source = None;
+            rec.boss_name = Some("Boneskinner".into());
+            assert!(!fractal_cm_repair_pending(&rec));
+
+            rec.boss_name = Some("MAMA".into());
+            rec.is_cm = Some(true);
+            assert!(!fractal_cm_repair_pending(&rec));
+
+            rec.is_cm = Some(false);
+            rec.url = None;
+            assert!(!fractal_cm_repair_pending(&rec));
+        }
+
+        #[test]
+        fn fractal_cm_mode_reads_ei_true_and_false() {
+            let rec = UploadRecord {
+                boss_name: Some("MAMA".into()),
+                ..Default::default()
+            };
+            assert_eq!(fractal_cm_mode(&rec, &json!({"isCM": true})), Some(true));
+            assert_eq!(fractal_cm_mode(&rec, &json!({"isCM": false})), Some(false));
+            assert_eq!(fractal_cm_mode(&rec, &json!({"isLegendaryCM": true})), None);
+        }
+
+        #[test]
+        fn apply_fractal_cm_mode_sets_true_or_verifies_false() {
+            let mut rec = UploadRecord::default();
+            rec.boss_name = Some("MAMA".into());
+            rec.is_cm = Some(false);
+            assert!(apply_fractal_cm_mode(&mut rec, true, "ei"));
+            assert_eq!(rec.is_cm, Some(true));
+            assert_eq!(rec.cm_source.as_deref(), Some("ei"));
+            assert_eq!(rec.cm_verified, Some(true));
+
+            let mut normal = UploadRecord::default();
+            normal.boss_name = Some("MAMA".into());
+            normal.is_cm = Some(false);
+            assert!(!apply_fractal_cm_mode(&mut normal, false, "dps.report"));
+            assert_eq!(normal.is_cm, Some(false));
+            assert_eq!(normal.cm_source.as_deref(), Some("dps.report"));
+            assert_eq!(normal.cm_verified, Some(true));
         }
     }
